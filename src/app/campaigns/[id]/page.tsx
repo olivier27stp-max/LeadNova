@@ -1001,7 +1001,11 @@ export default function CampaignDetailPage() {
     const contactLine = [phonePart, websitePart].filter(Boolean).join(" &nbsp;·&nbsp; ");
 
     // Build address line
-    const addressParts = [companySettings.address, companySettings.city, companySettings.province, companySettings.postalCode, companySettings.country].filter(Boolean);
+    // Même règle que le courriel envoyé : ligne d'adresse seulement si elle est complète (pas de « Canada » seul)
+    const addressComplete = missingPostalAddressFields(companySettings).length === 0;
+    const addressParts = addressComplete
+      ? [companySettings.address, companySettings.city, [companySettings.province, companySettings.postalCode].filter(Boolean).join(" "), companySettings.country || "Canada"].filter(Boolean)
+      : [];
     const addressHtml = addressParts.length > 0 ? `<br><span style="color:#9ca3af;font-size:11px;">${addressParts.join(", ")}</span>` : "";
 
     return `<!DOCTYPE html>

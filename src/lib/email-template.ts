@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { missingPostalAddressFields } from "./compliance";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -37,8 +38,12 @@ function legalCompanyName(name: string): string {
   return /\b(inc|ltée|ltee|ltd|llc|corp|enr|s\.?e\.?n\.?c)\.?$/i.test(name.trim()) ? name : `${name} Inc.`;
 }
 
-/** Adresse postale (LCAP) + pays, seulement avec les champs remplis. */
+/**
+ * Adresse postale (LCAP) + pays — seulement si elle est complète (adresse, ville, province, code postal).
+ * Incomplète → "" : pas de ligne « Canada » seule. (L'envoi est de toute façon bloqué sans adresse complète.)
+ */
 function postalAddressLine(info: CompanyInfo): string {
+  if (missingPostalAddressFields(info).length > 0) return "";
   const cityLine = [info.city, [info.province, info.postalCode].filter(Boolean).join(" ")].filter(Boolean).join(", ");
   return [info.address, cityLine, info.country || "Canada"].filter(Boolean).join(", ");
 }
@@ -95,13 +100,17 @@ export function wrapInEmailTemplate(
   // Logo seulement s'il est réellement défini (voir getCampaignLogo) : sinon ni image ni bloc vide
   const showLogo = logoEnabled === true;
 
+  // Signature courte (« Bonne journée, » + nom, entreprise, téléphone) : seulement si une signature
+  // est définie dans Paramètres → Entreprise. Signature vide → rien n'est ajouté après le message.
+  const hasSignature = !!info.emailSignature?.trim();
+
   // ── Greeting block ──
-  const greetingHtml = `
+  const greetingHtml = hasSignature ? `
           <tr>
             <td style="padding:24px 40px 0 40px;color:#374151;font-size:14px;line-height:1.8;">
               Bonne journ&eacute;e,
             </td>
-          </tr>`;
+          </tr>` : "";
 
   // ── Short signature (name, company, phone) ──
   const shortSigLines: string[] = [];
@@ -109,7 +118,7 @@ export function wrapInEmailTemplate(
   if (companyName) shortSigLines.push(`<span style="color:#6b7280;">${escapeHtml(companyName)}</span>`);
   if (phone) shortSigLines.push(`<a href="tel:${escapeHtml(phone)}" style="color:#374151;text-decoration:none;">${escapeHtml(phone)}</a>`);
 
-  const shortSigHtml = shortSigLines.length > 0
+  const shortSigHtml = hasSignature && shortSigLines.length > 0
     ? `
           <tr>
             <td style="padding:8px 40px 0 40px;color:#374151;font-size:14px;line-height:1.8;">
@@ -117,14 +126,6 @@ export function wrapInEmailTemplate(
             </td>
           </tr>`
     : "";
-
-  // ── Divider ──
-  const dividerHtml = `
-          <tr>
-            <td style="padding:20px 40px 0 40px;">
-              <hr style="border:none;border-top:1px solid #e5e7eb;margin:0;">
-            </td>
-          </tr>`;
 
   // ── Full signature block (contact card) ──
   const fullSigLines: string[] = [];
@@ -137,8 +138,9 @@ export function wrapInEmailTemplate(
   if (website) contactParts.push(`<a href="${escapeHtml(track(websiteHref))}" style="color:#2563eb;text-decoration:none;font-size:12px;">${escapeHtml(websiteDisplay)}</a>`);
   if (contactParts.length > 0) fullSigLines.push(contactParts.join(` <span style="color:#d1d5db;"> &middot; </span> `));
 
-  // Adresse postale + pays (LCAP)
-  fullSigLines.push(`<span style="color:#9ca3af;font-size:12px;">${escapeHtml(postalAddressLine(info))}</span>`);
+  // Adresse postale + pays (LCAP), seulement si complète
+  const addressLine = postalAddressLine(info);
+  if (addressLine) fullSigLines.push(`<span style="color:#9ca3af;font-size:12px;">${escapeHtml(addressLine)}</span>`);
 
   const fullSigHtml = fullSigLines.length > 0
     ? `
@@ -148,6 +150,14 @@ export function wrapInEmailTemplate(
             </td>
           </tr>`
     : "";
+
+  // ── Divider ── (seulement s'il sépare quelque chose : la carte de contact)
+  const dividerHtml = fullSigLines.length === 0 ? "" : `
+          <tr>
+            <td style="padding:20px 40px 0 40px;">
+              <hr style="border:none;border-top:1px solid #e5e7eb;margin:0;">
+            </td>
+          </tr>`;
 
   // ── Logo block ──
   const logoHtml = showLogo ? `
@@ -304,25 +314,28 @@ export function getTextFooter(companyInfo?: CompanyInfo, unsubscribeUrl?: string
     ? `Se désabonner: ${unsubscribeUrl}`
     : "";
 
-  // Short signature
-  const shortLines: string[] = [];
-  shortLines.push("Bonne journée,");
-  shortLines.push("");
-  if (contactName) shortLines.push(contactName);
-  if (companyName) shortLines.push(companyName);
-  if (phone) shortLines.push(phone);
+  // Signature courte : seulement si une signature est définie (même règle que le HTML)
+  const blocks: string[] = [];
+  if (info.emailSignature?.trim()) {
+    const shortLines: string[] = ["Bonne journée,", ""];
+    if (contactName) shortLines.push(contactName);
+    if (companyName) shortLines.push(companyName);
+    if (phone) shortLines.push(phone);
+    blocks.push(shortLines.join("\n"));
+  }
 
-  // Full signature
+  // Carte de contact (adresse seulement si complète)
   const fullLines: string[] = [];
-  fullLines.push("---");
   if (contactName) fullLines.push(contactName);
   if (companyName) fullLines.push(legalCompanyName(companyName));
   const contactParts: string[] = [];
   if (phone) contactParts.push(phone);
   if (website) contactParts.push(website);
   if (contactParts.length > 0) fullLines.push(contactParts.join(" · "));
-  fullLines.push(postalAddressLine(info));
+  const addressLine = postalAddressLine(info);
+  if (addressLine) fullLines.push(addressLine);
+  if (fullLines.length > 0) blocks.push(["---", ...fullLines].join("\n"));
 
-  const sig = `\n\n${shortLines.join("\n")}\n\n${fullLines.join("\n")}`;
-  return unsub ? `${sig}\n\n${unsub}` : sig;
+  if (unsub) blocks.push(unsub);
+  return blocks.length > 0 ? `\n\n${blocks.join("\n\n")}` : "";
 }

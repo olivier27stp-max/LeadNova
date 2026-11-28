@@ -215,6 +215,48 @@ async function isBlacklisted(email: string, workspaceId?: string | null): Promis
   return !!match;
 }
 
+type SendingAccount = { email: string; displayName: string | null; smtpHost: string; smtpPort: number; smtpUser: string; smtpPass: string };
+
+/** Expéditeur = la boîte d'envoi : From, Reply-To et SMTP de la boîte (jamais le SMTP principal). */
+function applySendingAccount(senderInfo: SenderInfo, account: SendingAccount): void {
+  const fromName = account.displayName || senderInfo.companyInfo.name || "";
+  senderInfo.from = fromName ? `"${fromName}" <${account.email}>` : account.email;
+  senderInfo.replyTo = account.email;
+  senderInfo.provider = "smtp";
+  senderInfo.smtp = {
+    host: account.smtpHost,
+    port: account.smtpPort,
+    secure: account.smtpPort === 465,
+    auth: { user: account.smtpUser, pass: decrypt(account.smtpPass) || account.smtpPass },
+  };
+}
+
+/**
+ * Corps HTML + texte d'un courriel de campagne : gabarit, pied (signature, adresse LCAP), lien de
+ * désabonnement, pixel d'ouverture et liens suivis. `trackingId` = id de l'EmailActivity
+ * (ou un id de test : les routes de suivi ignorent un id inconnu).
+ */
+function composeCampaignEmail(senderInfo: SenderInfo, body: string, trackingId: string): { html: string; text: string; unsubscribeUrl?: string } {
+  const appUrl = process.env.APP_URL
+    || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : undefined)
+    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined);
+  if (!appUrl) {
+    console.warn("[email-sender] APP_URL not set — tracking pixel and unsubscribe link will be missing");
+  }
+  // Use custom tracking domain if configured (e.g. https://track.clientdomain.com)
+  // Falls back to appUrl for tracking URLs
+  const trackingBase = senderInfo.trackingDomain
+    ? (senderInfo.trackingDomain.startsWith("http") ? senderInfo.trackingDomain : `https://${senderInfo.trackingDomain}`)
+    : appUrl;
+  const trackingPixelUrl = trackingBase ? `${trackingBase}/api/track/open/${trackingId}` : undefined;
+  const unsubscribeUrl = trackingBase ? `${trackingBase}/api/track/unsubscribe/${trackingId}` : undefined;
+  const trackLink = trackingBase ? (url: string) => buildClickUrl(trackingBase, trackingId, url) : undefined;
+  const hasLogo = !!getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
+  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, hasLogo, trackLink);
+  const text = body + getTextFooter(senderInfo.companyInfo, unsubscribeUrl);
+  return { html, text, unsubscribeUrl };
+}
+
 export const NO_SENDER_AVAILABLE = "Aucune boîte d'envoi disponible aujourd'hui (limites atteintes ou aucune boîte active) — reporté au lendemain";
 
 /**
@@ -304,23 +346,7 @@ export async function sendEmail(
   }
 
   // Expéditeur = la boîte d'envoi (From et Reply-To : les réponses y arrivent et y sont détectées en IMAP)
-  {
-    const { decrypt: dec } = await import("@/lib/crypto");
-    const fromName = multiSenderAccount.displayName || senderInfo.companyInfo.name || "";
-    const fromEmail = multiSenderAccount.email;
-    senderInfo.from = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail;
-    senderInfo.replyTo = fromEmail;
-    senderInfo.provider = "smtp";
-    senderInfo.smtp = {
-      host: multiSenderAccount.smtpHost,
-      port: multiSenderAccount.smtpPort,
-      secure: multiSenderAccount.smtpPort === 465,
-      auth: {
-        user: multiSenderAccount.smtpUser,
-        pass: dec(multiSenderAccount.smtpPass) || multiSenderAccount.smtpPass,
-      },
-    };
-  }
+  applySendingAccount(senderInfo, multiSenderAccount);
 
   // Block if no sender email configured
   const senderEmail = senderInfo.replyTo || senderInfo.from.match(/<(.+)>/)?.[1] || senderInfo.from;
@@ -356,28 +382,7 @@ export async function sendEmail(
     },
   });
 
-  const appUrl = process.env.APP_URL
-    || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : undefined)
-    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined);
-  if (!appUrl) {
-    console.warn("[email-sender] APP_URL not set — tracking pixel and unsubscribe link will be missing");
-  }
-  // Use custom tracking domain if configured (e.g. https://track.clientdomain.com)
-  // Falls back to appUrl for tracking URLs
-  const trackingBase = senderInfo.trackingDomain
-    ? (senderInfo.trackingDomain.startsWith("http") ? senderInfo.trackingDomain : `https://${senderInfo.trackingDomain}`)
-    : appUrl;
-  const trackingPixelUrl = trackingBase
-    ? `${trackingBase}/api/track/open/${activity.id}`
-    : undefined;
-  const unsubscribeUrl = trackingBase
-    ? `${trackingBase}/api/track/unsubscribe/${activity.id}`
-    : undefined;
-
-  const trackLink = trackingBase ? (url: string) => buildClickUrl(trackingBase, activity.id, url) : undefined;
-  const hasLogo = !!getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
-  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, hasLogo, trackLink);
-  const text = body + getTextFooter(senderInfo.companyInfo, unsubscribeUrl);
+  const { html, text, unsubscribeUrl } = composeCampaignEmail(senderInfo, body, activity.id);
 
   try {
     // Prospection : toujours par la boîte d'envoi (SMTP), jamais Gmail OAuth / Resend / SMTP principal
@@ -467,32 +472,25 @@ export function getRandomDelay(): number {
 }
 
 /**
- * Bouton « Tester » d'une campagne : part d'une boîte d'envoi (rotation normale), compte dans sa journée.
- * Jamais le SMTP principal (Paramètres → Courriel) ni Resend ; sans boîte disponible → refusé.
+ * Bouton « Tester » d'une campagne : envoyé EXACTEMENT comme un courriel de campagne — même boîte
+ * d'envoi (rotation normale), From, Reply-To, Message-ID, en-têtes List-Unsubscribe, pied et lien de
+ * désabonnement, même garde LCAP. Jamais le SMTP principal ni Resend ; sans boîte disponible → refusé.
+ * Compte dans la journée de la boîte (journal « test »), sans créer d'envoi de campagne.
  */
 export async function sendTestFromSendingAccount(
   workspaceId: string,
-  msg: { to: string; subject: string; html: string; text: string; attachments?: object[]; fallbackName?: string }
+  msg: { to: string; subject: string; body: string }
 ): Promise<{ success: boolean; error?: string; from?: string }> {
   const account = await getNextSendingAccount(workspaceId);
   if (!account) return { success: false, error: NO_SENDER_AVAILABLE };
-  const name = account.displayName || msg.fallbackName || "";
-  const from = name ? `"${name}" <${account.email}>` : account.email;
-  const transporter = nodemailer.createTransport({
-    host: account.smtpHost,
-    port: account.smtpPort,
-    secure: account.smtpPort === 465,
-    auth: { user: account.smtpUser, pass: decrypt(account.smtpPass) || account.smtpPass },
-  });
-  await transporter.sendMail({
-    from,
-    replyTo: account.email,
-    to: msg.to,
-    subject: msg.subject,
-    text: msg.text,
-    html: msg.html,
-    attachments: msg.attachments ?? [],
-  });
+
+  const senderInfo = await getSenderInfo(workspaceId);
+  const missingAddress = missingPostalAddressFields(senderInfo.companyInfo);
+  if (missingAddress.length > 0) return { success: false, error: postalAddressError(missingAddress) };
+
+  applySendingAccount(senderInfo, account);
+  const { html, text, unsubscribeUrl } = composeCampaignEmail(senderInfo, msg.body, `test-${account.id}-${Date.now().toString(36)}`);
+  await sendViaSmtp(msg.to, msg.subject, html, text, senderInfo, unsubscribeUrl, generateMessageId(account.email));
   await recordTestSend(account.id);
   return { success: true, from: account.email };
 }
