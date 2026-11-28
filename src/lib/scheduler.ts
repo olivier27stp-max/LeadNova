@@ -1,9 +1,8 @@
 import cron from "node-cron";
 import { processScheduledEmails } from "./process-scheduled-emails";
 import { processAutoFollowUps } from "./process-scheduled-emails";
-import { pollImapForUpdates } from "./imap-poller";
+import { pollAllInboxes } from "./imap-poller";
 import { processSlackQueue } from "./slack-notifications";
-import { prisma } from "./db";
 import { QUEBEC_TZ } from "./quebec-time";
 
 // Toutes les tâches suivent l'heure du Québec (le serveur Railway tourne en UTC)
@@ -42,30 +41,14 @@ export function startScheduler() {
     }
   }, CRON_OPTIONS);
 
-  // IMAP polling for replies & bounces — every 5 minutes
+  // Réponses et rebonds : IMAP de chaque boîte d'envoi — toutes les 5 minutes
   cron.schedule("*/5 * * * *", async () => {
     try {
-      const allSettings = await prisma.appSettings.findMany({
-        where: { workspaceId: { not: null } },
-        select: { workspaceId: true, data: true },
-      });
-
-      for (const setting of allSettings) {
-        if (!setting.workspaceId) continue;
-        const data = setting.data as Record<string, unknown>;
-        const emailSettings = (data?.email || {}) as Record<string, string>;
-        if (emailSettings.provider === "gmail_oauth") continue;
-        if (!emailSettings.smtpHost && !emailSettings.imapHost) continue;
-
-        try {
-          const result = await pollImapForUpdates(setting.workspaceId);
-          if (result.replies > 0 || result.bounces > 0) {
-            console.log(`[scheduler] IMAP: ${result.replies} réponse(s), ${result.bounces} bounce(s)`);
-          }
-        } catch (err) {
-          console.error("[scheduler] Erreur IMAP:", err);
-        }
+      const result = await pollAllInboxes();
+      if (result.replies > 0 || result.bounces > 0) {
+        console.log(`[scheduler] IMAP: ${result.replies} réponse(s), ${result.bounces} rebond(s)`);
       }
+      if (result.errors.length > 0) console.warn("[scheduler] IMAP, boîtes en erreur :", result.errors);
     } catch (err) {
       console.error("[scheduler] Erreur IMAP polling:", err);
     }
