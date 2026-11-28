@@ -93,4 +93,12 @@ test("adresse postale incomplète : refusé (LCAP), rien n'est envoyé", async (
   assert.equal(sent.length, 0);
 });
 
+test("aucun logo défini : le courriel part sans pièce jointe ni image de logo", async () => {
+  seed();
+  const r = await sendEmail("p1", "Lume", "Bonjour Jean", "c1");
+  assert.deepEqual(r, { success: true });
+  assert.deepEqual(sent[0].attachments, []);
+  assert.ok(!String(sent[0].html).includes("cid:company-logo"));
+});
+
 run("Envoi : boîtes d'envoi, Message-ID, LCAP");

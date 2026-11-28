@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { wrapInEmailTemplate, getTextFooter, getLogoAttachment, type CompanyInfo } from "@/lib/email-template";
+import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "@/lib/email-template";
 import { sendTestFromSendingAccount } from "@/lib/email-sender";
 
 // ─── Types ───────────────────────────────────────────────
@@ -107,14 +107,11 @@ export async function POST(
       ? String(emailSettings.logoEnabled) !== "false"
       : true;
 
-    const html = wrapInEmailTemplate(interpolatedBody, companyInfo, undefined, undefined, logoEnabled);
+    const logo = getCampaignLogo(logoUrl, logoEnabled);
+    const html = wrapInEmailTemplate(interpolatedBody, companyInfo, undefined, undefined, !!logo);
     const text = interpolatedBody + getTextFooter(companyInfo, undefined);
 
-    const attachments: object[] = [];
-    if (logoEnabled && logoUrl) {
-      const logoAttachment = getLogoAttachment(logoUrl);
-      if (logoAttachment) attachments.push(logoAttachment);
-    }
+    const attachments: object[] = logo ? [logo] : [];
 
     // Expéditeur = une boîte d'envoi (rotation normale) ; jamais le SMTP principal ni Resend
     const result = await sendTestFromSendingAccount(ctx.workspaceId, {

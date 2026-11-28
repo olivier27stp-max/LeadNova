@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import { buildClickUrl } from "@/lib/tracking";
 import { prisma } from "./db";
 import { DAILY_EMAIL_LIMIT, EMAIL_DELAY_MIN_SECONDS, EMAIL_DELAY_MAX_SECONDS } from "./config";
-import { wrapInEmailTemplate, getTextFooter, getLogoAttachment, type CompanyInfo } from "./email-template";
+import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "./email-template";
 import { decrypt } from "./crypto";
 import { startOfQuebecDay } from "./quebec-time";
 import { generateMessageId } from "./inbound-mail";
@@ -155,15 +155,9 @@ async function sendViaSmtp(
   // SMTP: use CID inline attachment (file embedded in email — works offline, no public URL needed).
   // Nodemailer natively supports CID, and the template already uses src="cid:company-logo".
   const finalHtml = html;
-  let attachments: object[] = [];
-
-  if (senderInfo.logoEnabled && senderInfo.logoUrl) {
-    const logoAttachment = getLogoAttachment(senderInfo.logoUrl);
-    if (logoAttachment) {
-      // Keep src="cid:company-logo" as-is — nodemailer resolves it via the attachment CID
-      attachments = [logoAttachment];
-    }
-  }
+  // Logo défini et trouvé → pièce jointe CID ; sinon aucune pièce jointe (et pas d'<img> dans le gabarit)
+  const logo = getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
+  const attachments: object[] = logo ? [logo] : [];
 
   await transporter.sendMail({
     from: senderInfo.from,
@@ -381,7 +375,8 @@ export async function sendEmail(
     : undefined;
 
   const trackLink = trackingBase ? (url: string) => buildClickUrl(trackingBase, activity.id, url) : undefined;
-  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, senderInfo.logoEnabled, trackLink);
+  const hasLogo = !!getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
+  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, hasLogo, trackLink);
   const text = body + getTextFooter(senderInfo.companyInfo, unsubscribeUrl);
 
   try {
