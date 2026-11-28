@@ -10,6 +10,8 @@ const UNIQUES: Record<string, string[][]> = {
   blacklist: [["workspaceId", "email"]],
   appSettings: [["workspaceId"]],
   workspaceMember: [["workspaceId", "userId"]],
+  inboundMessage: [["workspaceId", "messageId"]],
+  emailAccount: [["workspaceId", "email"]],
 };
 
 const COMPOUND: Record<string, string[]> = {
@@ -31,7 +33,8 @@ export function createFakePrisma() {
       if ("notIn" in c && (c.notIn as unknown[]).includes(v)) return false;
       if ("lt" in c && !((v as Date) < (c.lt as Date))) return false;
       if ("gte" in c && !((v as Date) >= (c.gte as Date))) return false;
-      if ("not" in c && v === c.not) return false;
+      if ("not" in c && (v ?? null) === c.not) return false;
+      if ("startsWith" in c && !(typeof v === "string" && v.startsWith(c.startsWith as string))) return false;
       return true;
     }
     return (v ?? null) === (cond ?? null);
@@ -60,8 +63,12 @@ export function createFakePrisma() {
   }
 
   function model(name: string) {
-    const findMany = async (args: { where?: Row; orderBy?: Row; take?: number } = {}) => {
+    const findMany = async (args: { where?: Row; orderBy?: Row; take?: number; select?: Row; include?: Row } = {}) => {
       let rows = t(name).filter((r) => match(name, r, args.where));
+      // Relation « prospect » demandée dans select/include : jointure simple
+      if ((args.select?.prospect || args.include?.prospect) && name !== "prospect") {
+        rows = rows.map((r) => Object.assign(r, { prospect: t("prospect").find((p) => p.id === r.prospectId) ?? null }));
+      }
       if (args.orderBy) {
         const [[key, dir]] = Object.entries(args.orderBy);
         rows = [...rows].sort((a, b) => ((a[key] as number) > (b[key] as number) ? 1 : -1) * (dir === "desc" ? -1 : 1));
@@ -77,6 +84,7 @@ export function createFakePrisma() {
     };
     return {
       findMany,
+      count: async (args: { where?: Row } = {}) => t(name).filter((r) => match(name, r, args.where)).length,
       findFirst: async (args: { where?: Row; orderBy?: Row } = {}) => (await findMany(args))[0] ?? null,
       findUnique: async (args: { where: Row }) => t(name).find((r) => match(name, r, args.where)) ?? null,
       create: async ({ data }: { data: Row }) => {
