@@ -5,6 +5,7 @@ import { sendEmail, canSendEmail, isUnverifiedGuess } from "@/lib/email-sender";
 import { logActivity } from "@/lib/activity";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
 import { postalAddressIssue } from "@/lib/compliance-server";
+import { queueRemainingForTomorrow } from "@/lib/process-scheduled-emails";
 import { pickCampaignMessage, formProviderLabel } from "@/lib/form-detection";
 
 interface CompanySettings {
@@ -135,11 +136,14 @@ export async function POST(
   let sent = 0;
   let failed = 0;
   const errors: string[] = [];
+  // Index du premier contact non envoyé faute de boîte disponible (null = tout a été tenté)
+  let deferredFrom: number | null = null;
 
-  for (const prospect of toSend) {
+  for (const [i, prospect] of toSend.entries()) {
     const { allowed, reason } = await canSendEmail(ctx.workspaceId);
     if (!allowed) {
       errors.push(`Limite journalière atteinte: ${reason}`);
+      deferredFrom = i;
       break;
     }
 
@@ -153,6 +157,7 @@ export async function POST(
     const result = await sendEmail(prospect.id, subject, body, id);
     if (result.deferred) {
       errors.push(result.error || "Aucune boîte d'envoi disponible");
+      deferredFrom = i;
       break;
     }
 
@@ -167,6 +172,15 @@ export async function POST(
     if (toSend.indexOf(prospect) < toSend.length - 1) {
       await new Promise((r) => setTimeout(r, 2000 + Math.random() * 3000));
     }
+  }
+
+  // Contacts restants : mis en file pour le lendemain (envoi planifié), jamais perdus
+  let deferred = 0;
+  if (deferredFrom !== null) {
+    const remainingIds = toSend.slice(deferredFrom).map((p) => p.id);
+    deferred = remainingIds.length;
+    await queueRemainingForTomorrow(ctx.workspaceId, id, remainingIds);
+    errors.push(`${deferred} contact(s) reporté(s) au lendemain (envoi planifié)`);
   }
 
   // Update campaign: mark as ACTIVE and record last sent time (used for follow-up scheduling)
@@ -202,7 +216,7 @@ export async function POST(
     relatedEntityId: id,
   });
 
-  return NextResponse.json({ sent, failed, skippedNoEmail, skippedAlreadySent, skippedGuessed, errors });
+  return NextResponse.json({ sent, failed, deferred, skippedNoEmail, skippedAlreadySent, skippedGuessed, errors });
   } catch (error) {
     return handleWorkspaceError(error);
   }

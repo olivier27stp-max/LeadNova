@@ -33,6 +33,7 @@ export function createFakePrisma() {
       if ("notIn" in c && (c.notIn as unknown[]).includes(v)) return false;
       if ("lt" in c && !((v as Date) < (c.lt as Date))) return false;
       if ("gte" in c && !((v as Date) >= (c.gte as Date))) return false;
+      if ("lte" in c && !((v as Date) <= (c.lte as Date))) return false;
       if ("not" in c && (v ?? null) === c.not) return false;
       if ("startsWith" in c && !(typeof v === "string" && v.startsWith(c.startsWith as string))) return false;
       return true;
