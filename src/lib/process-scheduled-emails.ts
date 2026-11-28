@@ -1,6 +1,6 @@
 import { prisma } from "./db";
 import { contactGreetingName } from "@/lib/owner-name";
-import { sendEmail, canSendEmail, isUnverifiedGuess } from "./email-sender";
+import { sendEmail, canSendEmail, isUnverifiedGuess, NO_SENDER_AVAILABLE } from "./email-sender";
 import { logActivity } from "./activity";
 import { pickCampaignMessage, formProviderLabel } from "./form-detection";
 import { isQuebecWeekend } from "./quebec-time";
@@ -57,6 +57,37 @@ function interpolate(
     .replace(/\{\{company_postal_code\}\}/g, company.postalCode || "")
     .replace(/\{\{company_country\}\}/g, company.country || "")
     .replace(/\{\{sender_name\}\}/g, company.name || "");
+}
+
+/**
+ * Envoi manuel interrompu faute de boîte d'envoi : les contacts restants partent le lendemain
+ * (envoi planifié), jamais perdus. S'ajoute à un envoi planifié déjà en attente pour la campagne.
+ */
+export async function queueRemainingForTomorrow(workspaceId: string, campaignId: string, prospectIds: string[]): Promise<void> {
+  if (prospectIds.length === 0) return;
+  const pending = await prisma.scheduledEmail.findFirst({
+    where: { workspaceId, campaignId, status: "PENDING" },
+    select: { id: true, snapshotProspectIds: true },
+  });
+  if (pending) {
+    // Liste vide = tous les contacts de la campagne : déjà couverts
+    if ((pending.snapshotProspectIds || []).length > 0) {
+      const merged = Array.from(new Set([...(pending.snapshotProspectIds || []), ...prospectIds]));
+      await prisma.scheduledEmail.update({ where: { id: pending.id }, data: { snapshotProspectIds: merged } });
+    }
+    return;
+  }
+  await prisma.scheduledEmail.create({
+    data: {
+      workspaceId,
+      campaignId,
+      scheduledFor: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      timezone: "America/Toronto",
+      status: "PENDING",
+      snapshotProspectIds: prospectIds,
+      error: NO_SENDER_AVAILABLE,
+    },
+  });
 }
 
 export async function processScheduledEmails(): Promise<{ processed: number; errors: string[] }> {
