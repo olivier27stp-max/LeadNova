@@ -44,13 +44,16 @@ src/lib/engagement-score.ts — Engagement /10 (ouvertures, clics, visites du si
 src/lib/reviews.ts       — Avis Google récents (Outscraper si OUTSCRAPER_API_KEY, sinon Places 5 avis)
 src/lib/tracking.ts      — Liens de clic signés (HMAC) ; routes publiques /api/track/{open,click,visit}
 src/lib/reply-classifier.ts — Ton des réponses (positive/neutre/négative/absence/désabonnement) via Claude
+src/lib/imap-poller.ts   — Réponses/rebonds : IMAP de CHAQUE boîte d'envoi (ACTIVE/WARMING ; identifiants IMAP, sinon ceux du SMTP), 5 min ; boîte de Paramètres → Courriel lue seulement sans boîte d'envoi. Dédoublonnage par Message-ID (table inbound_messages). Rattrapage : /api/cron/poll-inbox?days=30
+src/lib/inbound-mail.ts  — Rattachement réponse → envoi exact (In-Reply-To/References = EmailActivity.messageId, sinon expéditeur dans la même boîte), analyse des rebonds (5.x.x définitif → liste noire)
+src/lib/compliance.ts    — LCAP : adresse postale complète obligatoire (envoi, activation, planification bloqués sinon)
 src/lib/call-options.ts  — Listes du journal d'appels (résultat, qui, outil, objection, étape, raison de perte)
 src/lib/sales-stages.ts  — Étapes du pipeline (réponse positive → setting call → closing call → inscrit → payant / perdu) ; clés DEMO_* = closing call, TRIAL = inscrit
 src/lib/sales-pipeline.ts — setSalesStage / advanceSalesStage : seule façon de changer Prospect.salesStage (historique daté dans activity_logs « sales_stage », metadata { from, to })
 src/app/funnel/page.tsx  — Page « Pipeline » : tableau glisser-déposer (@dnd-kit), filtre par campagne (ou toutes), KPI (réponse, réponse positive, courriel → inscription, inscription → payant) + funnel par période (/api/pipeline)
 src/app/calls/page.tsx   — Page « Appels » : KPI, entonnoir, objections, calibrage de la Chance, rappels du jour, prospects chauds
 src/lib/activity.ts     — logActivity() helper
-src/lib/email-sender.ts — Nodemailer SMTP
+src/lib/email-sender.ts — Nodemailer SMTP, toujours par une boîte d'envoi (rotation) ; jamais par le SMTP principal (sans boîte dispo → reporté au lendemain) ; Message-ID posé et stocké
 prisma/schema.prisma    — Full DB schema
 ```
 

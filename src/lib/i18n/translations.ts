@@ -590,9 +590,9 @@ export const translations = {
     emailSignature: { fr: "Signature email par défaut", en: "Default email signature" },
     emailSignaturePlaceholder: { fr: "Cordialement,\nOlivier\nMon Entreprise", en: "Best regards,\nOlivier\nMy Company" },
     availableVariables: { fr: "Variables disponibles dans les emails", en: "Available variables in emails" },
-    emailInfoNote: { fr: "Les emails de campagne sont envoyés au nom de votre entreprise. Les réponses des prospects arrivent à l'adresse", en: "Campaign emails are sent on behalf of your company. Prospect replies go to the" },
-    emailInfoContact: { fr: "email de contact", en: "contact email" },
-    emailInfoSuffix: { fr: "ci-dessus.", en: "above." },
+    emailInfoNote: { fr: "Les courriels de campagne partent de vos boîtes d'envoi (Paramètres → Courriel), au nom de votre entreprise. Les réponses des prospects arrivent dans la boîte qui a envoyé le courriel : LeadNova lit chacune de ces boîtes (IMAP) pour détecter les réponses, les rebonds et les désabonnements. L'email de contact", en: "Campaign emails are sent from your sending mailboxes (Settings → Email), on behalf of your company. Prospect replies go to the mailbox that sent the email: LeadNova reads each of these mailboxes (IMAP) to detect replies, bounces and unsubscribes. The contact email" },
+    emailInfoContact: { fr: "ci-dessus", en: "above" },
+    emailInfoSuffix: { fr: "n'envoie jamais de prospection et ne reçoit pas les réponses.", en: "never sends prospecting emails and does not receive replies." },
 
     // Team section
     inviteMembers: { fr: "Inviter des membres", en: "Invite members" },
