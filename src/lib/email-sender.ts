@@ -1,14 +1,13 @@
 import nodemailer from "nodemailer";
 import { buildClickUrl } from "@/lib/tracking";
-import { Resend } from "resend";
-import fs from "fs";
-import pathMod from "path";
 import { prisma } from "./db";
 import { DAILY_EMAIL_LIMIT, EMAIL_DELAY_MIN_SECONDS, EMAIL_DELAY_MAX_SECONDS } from "./config";
 import { wrapInEmailTemplate, getTextFooter, getLogoAttachment, type CompanyInfo } from "./email-template";
 import { decrypt } from "./crypto";
-import { sendViaGmailApi } from "./gmail";
 import { startOfQuebecDay } from "./quebec-time";
+import { generateMessageId } from "./inbound-mail";
+import { missingPostalAddressFields, postalAddressError } from "./compliance";
+import { hasSendingCapacity } from "./email-account-rotation";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -142,137 +141,20 @@ async function getSenderInfo(workspaceId?: string | null): Promise<SenderInfo> {
 
 // ─── Send implementations ────────────────────────────────
 
-async function sendViaResend(
-  to: string,
-  subject: string,
-  html: string,
-  text: string,
-  senderInfo: SenderInfo,
-  unsubscribeUrl?: string
-): Promise<void> {
-  const apiKey = process.env.RESEND_API_KEY;
-  if (!apiKey) throw new Error("RESEND_API_KEY non configurée");
-  const resend = new Resend(apiKey);
-
-  // Logo strategy for Resend:
-  // 1. Best: public URL (works everywhere including Gmail) — requires APP_URL
-  // 2. Fallback: read file from disk + embed as base64 data URI
-  //    (won't show in Gmail but works in Apple Mail, Outlook, etc. — acceptable for local dev)
-  let finalHtml = html;
-  let attachments: Array<{ filename: string; content: Buffer; content_type: string }> | undefined;
-
-  if (senderInfo.logoEnabled && senderInfo.logoUrl) {
-    const publicLogoUrl = resolvePublicLogoUrl(senderInfo.logoUrl);
-    if (publicLogoUrl) {
-      finalHtml = html.replace(/src="cid:company-logo"/g, `src="${publicLogoUrl}"`);
-    } else {
-      // Local dev fallback: read file from disk and embed as base64
-      const logoFile = readLogoFromDisk(senderInfo.logoUrl);
-      if (logoFile) {
-        const base64 = logoFile.content.toString("base64");
-        const dataUri = `data:${logoFile.contentType};base64,${base64}`;
-        finalHtml = html.replace(/src="cid:company-logo"/g, `src="${dataUri}"`);
-        // Also attach the file so email clients that support attachments can reference it
-        attachments = [{
-          filename: logoFile.filename,
-          content: logoFile.content,
-          content_type: logoFile.contentType,
-        }];
-      }
-    }
-  }
-
-  // Resend requires a verified domain for From.
-  // Free mail domains (gmail, hotmail, etc.) cannot be used as From.
-  // Strategy: use company name + verified domain as From, contactEmail as Reply-To.
-  const contactEmail = senderInfo.replyTo
-    || senderInfo.from.match(/<(.+)>/)?.[1]
-    || senderInfo.from;
-  const contactDomain = contactEmail.split("@")[1] || "";
-  const freeMailDomains = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "aol.com"];
-  const isFreeMail = !contactEmail || freeMailDomains.includes(contactDomain.toLowerCase());
-  const companyName = senderInfo.companyInfo.name || "LeadNova";
-
-  // If the contactEmail domain is verified on Resend, use it directly.
-  // Otherwise, use onboarding@resend.dev with the company name as display name.
-  const resendFrom = isFreeMail
-    ? `${companyName} <onboarding@resend.dev>`
-    : senderInfo.from;
-
-  await resend.emails.send({
-    from: resendFrom,
-    to,
-    subject,
-    html: finalHtml,
-    text,
-    attachments,
-    // Reply-To always points to the real contactEmail from Settings
-    replyTo: contactEmail || undefined,
-    headers: unsubscribeUrl ? {
-      "List-Unsubscribe": `<${unsubscribeUrl}>`,
-      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-    } : undefined,
-  });
-}
-
-/**
- * Reads a logo file from disk (public/ directory).
- */
-function readLogoFromDisk(logoUrl: string): { filename: string; content: Buffer; contentType: string } | null {
-  try {
-    let filePath: string;
-    if (logoUrl.startsWith("/") && !logoUrl.startsWith("//")) {
-      filePath = pathMod.join(process.cwd(), "public", logoUrl.slice(1));
-    } else {
-      filePath = pathMod.join(process.cwd(), "public", "leadnova-logo.png");
-    }
-    if (!fs.existsSync(filePath)) return null;
-    const ext = pathMod.extname(filePath).slice(1).toLowerCase() || "png";
-    const mimeMap: Record<string, string> = {
-      png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
-      gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
-    };
-    return {
-      filename: `logo.${ext}`,
-      content: fs.readFileSync(filePath),
-      contentType: mimeMap[ext] || "image/png",
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolves a logo path (e.g. "/upload-123.jpeg") to a fully public URL.
- * Required because email clients (especially Gmail) strip base64 data URIs
- * and CID attachments don't work with Resend.
- */
-function resolvePublicLogoUrl(logoUrl: string): string | null {
-  if (!logoUrl) return null;
-  // Already a full URL
-  if (logoUrl.startsWith("http://") || logoUrl.startsWith("https://")) return logoUrl;
-  // Local path like "/upload-123.jpeg" — prepend APP_URL
-  const appUrl = process.env.APP_URL
-    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null);
-  if (!appUrl) return null;
-  const base = appUrl.endsWith("/") ? appUrl.slice(0, -1) : appUrl;
-  const path = logoUrl.startsWith("/") ? logoUrl : `/${logoUrl}`;
-  return `${base}${path}`;
-}
-
 async function sendViaSmtp(
   to: string,
   subject: string,
   html: string,
   text: string,
   senderInfo: SenderInfo,
-  unsubscribeUrl?: string
+  unsubscribeUrl?: string,
+  messageId?: string
 ): Promise<void> {
   const transporter = nodemailer.createTransport(senderInfo.smtp);
 
   // SMTP: use CID inline attachment (file embedded in email — works offline, no public URL needed).
   // Nodemailer natively supports CID, and the template already uses src="cid:company-logo".
-  let finalHtml = html;
+  const finalHtml = html;
   let attachments: object[] = [];
 
   if (senderInfo.logoEnabled && senderInfo.logoUrl) {
@@ -286,6 +168,7 @@ async function sendViaSmtp(
   await transporter.sendMail({
     from: senderInfo.from,
     ...(senderInfo.replyTo ? { replyTo: senderInfo.replyTo } : {}),
+    ...(messageId ? { messageId } : {}),
     to,
     subject,
     text,
@@ -338,7 +221,13 @@ async function isBlacklisted(email: string, workspaceId?: string | null): Promis
   return !!match;
 }
 
-export async function canSendEmail(): Promise<{
+export const NO_SENDER_AVAILABLE = "Aucune boîte d'envoi disponible aujourd'hui (limites atteintes ou aucune boîte active) — reporté au lendemain";
+
+/**
+ * Peut-on envoyer maintenant ? Limite globale + (avec workspaceId) au moins une boîte d'envoi
+ * avec de la capacité. La prospection ne part JAMAIS du SMTP principal (Paramètres → Courriel).
+ */
+export async function canSendEmail(workspaceId?: string | null): Promise<{
   allowed: boolean;
   reason?: string;
   sentToday: number;
@@ -353,6 +242,10 @@ export async function canSendEmail(): Promise<{
     };
   }
 
+  if (workspaceId && !(await hasSendingCapacity(workspaceId))) {
+    return { allowed: false, reason: NO_SENDER_AVAILABLE, sentToday };
+  }
+
   return { allowed: true, sentToday };
 }
 
@@ -364,7 +257,7 @@ export async function sendEmail(
   body: string,
   campaignId?: string,
   options?: { followUpIndex?: number }
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; deferred?: boolean }> {
   const prospect = await prisma.prospect.findUnique({
     where: { id: prospectId },
   });
@@ -403,18 +296,21 @@ export async function sendEmail(
     }
   }
 
-  // If no multi-sender account, fall back to single-sender with global limit check
+  // Plus de repli vers le SMTP principal : sans boîte d'envoi disponible, l'envoi attend le lendemain
   if (!multiSenderAccount) {
-    const { allowed, reason } = await canSendEmail();
-    if (!allowed) {
-      return { success: false, error: reason };
-    }
+    return { success: false, error: NO_SENDER_AVAILABLE, deferred: true };
   }
 
   const senderInfo = await getSenderInfo(prospect.workspaceId);
 
-  // Override sender info with multi-sender account if available
-  if (multiSenderAccount) {
+  // LCAP : pas de courriel commercial sans l'adresse postale de l'entreprise
+  const missingAddress = missingPostalAddressFields(senderInfo.companyInfo);
+  if (missingAddress.length > 0) {
+    return { success: false, error: postalAddressError(missingAddress) };
+  }
+
+  // Expéditeur = la boîte d'envoi (From et Reply-To : les réponses y arrivent et y sont détectées en IMAP)
+  {
     const { decrypt: dec } = await import("@/lib/crypto");
     const fromName = multiSenderAccount.displayName || senderInfo.companyInfo.name || "";
     const fromEmail = multiSenderAccount.email;
@@ -450,11 +346,14 @@ export async function sendEmail(
   }
 
   const fuIndex = options?.followUpIndex ?? 0;
+  // Message-ID posé par nous : les réponses (In-Reply-To / References) et les rebonds s'y rattachent
+  const messageId = generateMessageId(multiSenderAccount.email);
   const activity = await prisma.emailActivity.create({
     data: {
       prospectId,
       campaignId: resolvedCampaignId,
-      emailAccountId: multiSenderAccount?.id || null,
+      emailAccountId: multiSenderAccount.id,
+      messageId,
       emailSubject: subject,
       emailBody: body,
       sentAt: new Date(),
@@ -486,45 +385,8 @@ export async function sendEmail(
   const text = body + getTextFooter(senderInfo.companyInfo, unsubscribeUrl);
 
   try {
-    if (senderInfo.provider === "gmail_oauth" && senderInfo.workspaceId) {
-      // Gmail OAuth: build logo attachment for CID if enabled
-      let logoAttachment: { filename: string; content: Buffer; contentType: string; cid: string } | undefined;
-      if (senderInfo.logoEnabled && senderInfo.logoUrl) {
-        const logo = getLogoAttachment(senderInfo.logoUrl);
-        if (logo) {
-          logoAttachment = {
-            filename: (logo as { filename: string }).filename,
-            content: (logo as { content: Buffer }).content,
-            contentType: (logo as { contentType: string }).contentType,
-            cid: "company-logo",
-          };
-        }
-      }
-
-      const result = await sendViaGmailApi(
-        senderInfo.workspaceId,
-        prospect.email,
-        subject,
-        html,
-        text,
-        senderInfo.from,
-        senderInfo.replyTo,
-        unsubscribeUrl,
-        logoAttachment
-      );
-
-      // Store Gmail message ID for reply/bounce tracking
-      if (result.gmailMessageId) {
-        await prisma.emailActivity.update({
-          where: { id: activity.id },
-          data: { gmailMessageId: result.gmailMessageId },
-        });
-      }
-    } else if (senderInfo.provider === "resend") {
-      await sendViaResend(prospect.email, subject, html, text, senderInfo, unsubscribeUrl);
-    } else {
-      await sendViaSmtp(prospect.email, subject, html, text, senderInfo, unsubscribeUrl);
-    }
+    // Prospection : toujours par la boîte d'envoi (SMTP), jamais Gmail OAuth / Resend / SMTP principal
+    await sendViaSmtp(prospect.email, subject, html, text, senderInfo, unsubscribeUrl, messageId);
 
     await prisma.prospect.update({
       where: { id: prospectId },
@@ -618,7 +480,7 @@ export async function sendBatch(
   const errors: string[] = [];
 
   for (const id of prospectIds) {
-    const { allowed } = await canSendEmail();
+    const { allowed } = await canSendEmail(); // sendEmail vérifie aussi la boîte d'envoi
     if (!allowed) {
       errors.push("Daily limit reached, stopping batch");
       break;

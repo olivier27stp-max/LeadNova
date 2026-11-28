@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { sendEmail, canSendEmail, isUnverifiedGuess } from "@/lib/email-sender";
 import { logActivity } from "@/lib/activity";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
+import { postalAddressIssue } from "@/lib/compliance-server";
 import { pickCampaignMessage, formProviderLabel } from "@/lib/form-detection";
 
 interface CompanySettings {
@@ -93,6 +94,12 @@ export async function POST(
   const settingsData = settingsRecord?.data as Record<string, unknown> | null;
   const companySettings = (settingsData?.company || {}) as CompanySettings;
 
+  // LCAP : pas d'envoi sans adresse postale complète
+  const addressIssue = await postalAddressIssue(ctx.workspaceId);
+  if (addressIssue) {
+    return NextResponse.json({ error: addressIssue, code: "POSTAL_ADDRESS_MISSING" }, { status: 400 });
+  }
+
   // Block sending if contact email is not configured
   if (!companySettings.email) {
     return NextResponse.json(
@@ -130,7 +137,7 @@ export async function POST(
   const errors: string[] = [];
 
   for (const prospect of toSend) {
-    const { allowed, reason } = await canSendEmail();
+    const { allowed, reason } = await canSendEmail(ctx.workspaceId);
     if (!allowed) {
       errors.push(`Limite journalière atteinte: ${reason}`);
       break;
@@ -144,6 +151,10 @@ export async function POST(
     const body = interpolate(message.body, prospect, companySettings);
 
     const result = await sendEmail(prospect.id, subject, body, id);
+    if (result.deferred) {
+      errors.push(result.error || "Aucune boîte d'envoi disponible");
+      break;
+    }
 
     if (result.success) {
       sent++;

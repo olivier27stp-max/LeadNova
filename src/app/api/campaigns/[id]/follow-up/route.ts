@@ -314,7 +314,7 @@ export async function POST(
         continue;
       }
 
-      const { allowed } = await canSendEmail();
+      const { allowed } = await canSendEmail(ctx.workspaceId);
       if (!allowed) {
         errors.push("Limite journalière atteinte");
         break;
@@ -343,6 +343,10 @@ export async function POST(
       const emailBody = interpolate(template.body, prospect, companySettings);
 
       const result = await sendEmail(prospect.id, subject, emailBody, id, { followUpIndex: followUpIndex + 1 });
+      if (result.deferred) {
+        errors.push(result.error || "Aucune boîte d'envoi disponible");
+        break;
+      }
 
       if (result.success) {
         sent++;

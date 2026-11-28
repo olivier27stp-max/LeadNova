@@ -168,3 +168,25 @@ export function buildAccountSmtpConfig(account: {
     },
   };
 }
+
+/**
+ * Au moins une boîte d'envoi (ACTIVE ou WARMING) a encore de la capacité aujourd'hui ?
+ * Lecture seule (contrairement à getNextSendingAccount qui remet les compteurs du jour à zéro).
+ */
+export async function hasSendingCapacity(workspaceId: string): Promise<boolean> {
+  const today = TODAY_FORMAT();
+  const accounts = await prisma.emailAccount.findMany({
+    where: { workspaceId, status: { in: ["ACTIVE", "WARMING"] } },
+    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, warmupStartedAt: true, warmupDayNumber: true },
+  });
+  for (const a of accounts) {
+    const sent = a.sentTodayDate === today ? a.sentToday : 0;
+    let day = a.warmupDayNumber || 1;
+    if (a.status === "WARMING" && a.warmupStartedAt && a.sentTodayDate !== today) {
+      day = Math.floor((Date.now() - new Date(a.warmupStartedAt).getTime()) / 86400000) + 1;
+    }
+    const limit = a.status === "WARMING" ? getWarmupVolume(day, a.dailyLimit) : a.dailyLimit;
+    if (sent < limit) return true;
+  }
+  return false;
+}
