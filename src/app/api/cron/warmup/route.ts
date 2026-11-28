@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { processWarmup } from "@/lib/warmup";
 
+// Préchauffage interne désactivé (INTERNAL_WARMUP_ENABLED = false) : répond { disabled: true } sans rien envoyer.
 export async function POST(request: NextRequest) {
   const authHeader = request.headers.get("authorization");
   const cronSecret = process.env.CRON_SECRET;

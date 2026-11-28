@@ -32,14 +32,21 @@ export async function PATCH(
     if (body.imapUser !== undefined) data.imapUser = body.imapUser || null;
     if (body.imapPass !== undefined && body.imapPass !== "") data.imapPass = encrypt(body.imapPass);
     if (body.dailyLimit !== undefined) data.dailyLimit = Math.min(Math.max(parseInt(body.dailyLimit, 10), 1), 500);
+    // Prospection pendant le préchauffage : 0 (aucune campagne) à 500 par jour
+    if (body.warmupProspectLimit !== undefined) {
+      const v = parseInt(body.warmupProspectLimit, 10);
+      if (Number.isNaN(v)) return NextResponse.json({ error: "Plafond de prospection invalide" }, { status: 400 });
+      data.warmupProspectLimit = Math.min(Math.max(v, 0), 500);
+    }
 
     if (body.status !== undefined) {
       const valid = ["WARMING", "ACTIVE", "PAUSED"];
       if (valid.includes(body.status)) {
         data.status = body.status;
-        if (body.status === "WARMING" && account.status !== "WARMING") {
+        // Début du préchauffage : seulement la première fois (une pause ne remet pas le compteur de jours à zéro)
+        if (body.status === "WARMING" && account.status !== "WARMING" && !account.warmupStartedAt) {
           data.warmupStartedAt = new Date();
-          data.warmupDayNumber = 0;
+          data.warmupDayNumber = 1;
         }
       }
     }

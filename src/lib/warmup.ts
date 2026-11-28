@@ -2,6 +2,14 @@ import { prisma } from "@/lib/db";
 import { decrypt } from "@/lib/crypto";
 import * as nodemailer from "nodemailer";
 import { getWarmupVolume, recordWarmupSend } from "@/lib/email-account-rotation";
+import { quebecDateString, quebecWarmupDay } from "@/lib/quebec-time";
+
+/**
+ * Préchauffage INTERNE désactivé : le préchauffage est confié à un service externe (vrai réseau).
+ * Aucune tâche planifiée ne l'appelle, et même appelé (route /api/cron/warmup) il n'envoie rien.
+ * Code conservé pour l'instant ; ne repasser à true qu'avec l'accord d'Olivier.
+ */
+export const INTERNAL_WARMUP_ENABLED = false;
 
 // ─── Warm-up email templates (randomized for human-like behavior) ─────
 
@@ -53,11 +61,12 @@ function randomPick<T>(arr: T[]): T {
 
 // ─── Main warm-up processor ─────────────────────────────────
 
-export async function processWarmup(): Promise<{ sent: number; promoted: number; errors: string[] }> {
+export async function processWarmup(): Promise<{ sent: number; promoted: number; errors: string[]; disabled?: boolean }> {
+  if (!INTERNAL_WARMUP_ENABLED) return { sent: 0, promoted: 0, errors: [], disabled: true };
   let totalSent = 0;
-  let totalPromoted = 0;
+  const totalPromoted = 0;
   const allErrors: string[] = [];
-  const today = new Date().toISOString().split("T")[0];
+  const today = quebecDateString(); // date du Québec, comme la rotation
 
   // Find all workspaces with WARMING accounts
   const warmingAccounts = await prisma.emailAccount.findMany({
@@ -85,7 +94,7 @@ export async function processWarmup(): Promise<{ sent: number; promoted: number;
     for (const account of accounts) {
       // Lazy daily reset & day increment
       if (account.sentTodayDate !== today) {
-        const newDay = account.warmupDayNumber + 1;
+        const newDay = quebecWarmupDay(account.warmupStartedAt);
         await prisma.emailAccount.update({
           where: { id: account.id },
           data: { sentToday: 0, sentTodayDate: today, warmupDayNumber: newDay },
@@ -99,15 +108,7 @@ export async function processWarmup(): Promise<{ sent: number; promoted: number;
       const remaining = volume - account.sentToday;
       if (remaining <= 0) continue;
 
-      // Auto-promote if warm-up is complete (volume >= dailyLimit)
-      if (5 * account.warmupDayNumber >= account.dailyLimit) {
-        await prisma.emailAccount.update({
-          where: { id: account.id },
-          data: { status: "ACTIVE" },
-        });
-        totalPromoted++;
-        continue;
-      }
+      // Plus de passage automatique en « ACTIVE » : seulement à la main dans l'interface
 
       // Pick random recipients from other accounts in this workspace
       const recipients = allAccounts.filter((a) => a.id !== account.id);
@@ -133,7 +134,6 @@ export async function processWarmup(): Promise<{ sent: number; promoted: number;
             to: recipient.email,
             subject: randomPick(WARMUP_SUBJECTS),
             text: randomPick(WARMUP_BODIES),
-            headers: { "X-LN-Warmup": account.id },
           });
 
           await recordWarmupSend(account.id);

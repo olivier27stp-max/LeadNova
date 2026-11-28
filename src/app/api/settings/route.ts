@@ -74,6 +74,8 @@ const DEFAULT_SETTINGS = {
     stopOnReply: true,
     stopOnExcluded: true,
     skipWeekends: true,
+    // Pixel de suivi des ouvertures : désactivé par défaut (clics et désabonnement fonctionnent toujours)
+    trackOpens: false,
   },
   targeting: {
     keywords: [],

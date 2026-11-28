@@ -5,6 +5,8 @@ import { useTheme } from "@/components/ThemeProvider";
 import { useLanguage, useTranslation } from "@/components/LanguageProvider";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
+import { effectiveProspectLimit } from "@/lib/prospect-limit";
+import { quebecDateString, quebecWarmupDay } from "@/lib/quebec-time";
 import AiAssistButton from "@/components/AiAssistButton";
 import ProspectTagsSettings from "@/components/ProspectTagsSettings";
 import SlackNotificationsSettings from "@/components/SlackNotificationsSettings";
@@ -60,8 +62,6 @@ import {
   ArrowRight,
   StickyNote,
   SendHorizonal,
-  Play,
-  Pause,
   Flame,
   Upload,
 } from "lucide-react";
@@ -129,6 +129,7 @@ interface Settings {
     stopOnReply: boolean;
     stopOnExcluded: boolean;
     skipWeekends: boolean;
+    trackOpens: boolean;
   };
   appearance: {
     language: string;
@@ -459,7 +460,7 @@ export default function SettingsPage() {
     imapHost: string | null; imapPort: number | null; imapUser: string | null;
     dailyLimit: number; sentToday: number; sentTodayDate: string | null;
     totalSent: number; status: string; warmupStartedAt: string | null;
-    warmupDayNumber: number; bounceCount: number; lastError: string | null;
+    warmupDayNumber: number; warmupProspectLimit: number; bounceCount: number; lastError: string | null;
     lastUsedAt: string | null; sortOrder: number; createdAt: string;
   }
   const [emailAccounts, setEmailAccounts] = useState<EmailAccountRow[]>([]);
@@ -1844,14 +1845,24 @@ export default function SettingsPage() {
           fetchEmailAccounts();
         }
 
-        async function handleToggleStatus(id: string, current: string) {
-          const newStatus = current === "ACTIVE" ? "PAUSED" : current === "PAUSED" ? "ACTIVE" : current === "WARMING" ? "PAUSED" : "ACTIVE";
+        // Statut choisi à la main : une boîte ne passe jamais toute seule de « Préchauffage » à « Active »
+        async function handleSetStatus(id: string, status: string) {
           await fetch(`/api/email-accounts/${id}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: newStatus }),
+            body: JSON.stringify({ status }),
           });
           fetchEmailAccounts();
+        }
+
+        async function handleUpdateWarmupProspectLimit(id: string, value: number) {
+          const v = Math.min(Math.max(Number.isFinite(value) ? Math.round(value) : 0, 0), 500);
+          setEmailAccounts(prev => prev.map(a => a.id === id ? { ...a, warmupProspectLimit: v } : a));
+          await fetch(`/api/email-accounts/${id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ warmupProspectLimit: v }),
+          });
         }
 
         async function handleUpdateLimit(id: string, limit: number) {
@@ -2248,11 +2259,11 @@ export default function SettingsPage() {
                     </div>
                     <div>
                       <span className="text-foreground-muted">{locale === "en" ? "Capacity/day" : "Capacité/jour"}: </span>
-                      <span className="font-semibold text-foreground">{emailAccounts.filter(a => a.status === "ACTIVE").reduce((sum, a) => sum + a.dailyLimit, 0)}</span>
+                      <span className="font-semibold text-foreground">{emailAccounts.reduce((sum, a) => sum + effectiveProspectLimit(a), 0)}</span>
                     </div>
                     <div>
                       <span className="text-foreground-muted">{locale === "en" ? "Sent today" : "Envoyés aujourd'hui"}: </span>
-                      <span className="font-semibold text-foreground">{emailAccounts.reduce((sum, a) => sum + (a.sentTodayDate === new Date().toISOString().split("T")[0] ? a.sentToday : 0), 0)}</span>
+                      <span className="font-semibold text-foreground">{emailAccounts.reduce((sum, a) => sum + (a.sentTodayDate === quebecDateString() ? a.sentToday : 0), 0)}</span>
                     </div>
                   </div>
                 )}
@@ -2300,8 +2311,10 @@ export default function SettingsPage() {
                     {/* Accounts */}
                     {accounts.map((account) => {
                       const badge = STATUS_BADGE[account.status] || STATUS_BADGE.ERROR;
-                      const today = new Date().toISOString().split("T")[0];
+                      // Date du Québec (comme le serveur) : plus de remise à zéro apparente entre 19 h et minuit
+                      const today = quebecDateString();
                       const sentToday = account.sentTodayDate === today ? account.sentToday : 0;
+                      const limit = effectiveProspectLimit(account);
 
                       return (
                         <div key={account.id} className="px-4 py-3 border-b border-border last:border-b-0 hover:bg-background-subtle/50 transition-colors">
@@ -2320,12 +2333,12 @@ export default function SettingsPage() {
                             {/* Daily progress */}
                             <div className="text-right shrink-0 w-20">
                               <div className="text-xs font-mono tabular-nums text-foreground">
-                                {sentToday}/{account.dailyLimit}
+                                {sentToday}/{limit}
                               </div>
                               <div className="w-full h-1 bg-background-muted rounded-full mt-1">
                                 <div
                                   className="h-1 bg-primary rounded-full transition-all"
-                                  style={{ width: `${Math.min(100, (sentToday / account.dailyLimit) * 100)}%` }}
+                                  style={{ width: `${limit > 0 ? Math.min(100, (sentToday / limit) * 100) : 0}%` }}
                                 />
                               </div>
                             </div>
@@ -2334,19 +2347,22 @@ export default function SettingsPage() {
                             {account.status === "WARMING" && (
                               <div className="text-center shrink-0 w-14">
                                 <Flame className="size-3.5 text-warning mx-auto" />
-                                <p className="text-[10px] text-foreground-muted">J{account.warmupDayNumber}</p>
+                                <p className="text-[10px] text-foreground-muted">J{quebecWarmupDay(account.warmupStartedAt)}</p>
                               </div>
                             )}
 
                             {/* Actions */}
                             <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                onClick={() => handleToggleStatus(account.id, account.status)}
-                                className="p-1.5 rounded-md text-foreground-muted hover:text-foreground hover:bg-background-muted transition-colors"
-                                title={account.status === "ACTIVE" || account.status === "WARMING" ? "Pause" : "Activer"}
+                              <Select
+                                value={account.status}
+                                onChange={(e) => handleSetStatus(account.id, e.target.value)}
+                                className="text-xs h-7 py-1"
+                                aria-label={locale === "en" ? "Status" : "Statut"}
                               >
-                                {account.status === "ACTIVE" || account.status === "WARMING" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
-                              </button>
+                                <option value="WARMING">{STATUS_BADGE.WARMING.label}</option>
+                                <option value="ACTIVE">{STATUS_BADGE.ACTIVE.label}</option>
+                                <option value="PAUSED">{STATUS_BADGE.PAUSED.label}</option>
+                              </Select>
                               <button
                                 onClick={() => handleTestAccount(account.id)}
                                 className="p-1.5 rounded-md text-foreground-muted hover:text-primary hover:bg-primary-subtle transition-colors"
@@ -2384,6 +2400,31 @@ export default function SettingsPage() {
                               className="flex-1 h-1 accent-primary cursor-pointer"
                             />
                             <span className="text-[10px] font-mono text-foreground w-8 text-right">{account.dailyLimit}</span>
+                          </div>
+
+                          {/* Prospection pendant le préchauffage (préchauffage externe) */}
+                          <div className="mt-2 flex items-center gap-2">
+                            <label htmlFor={`wpl-${account.id}`} className="text-[10px] text-foreground-muted shrink-0">
+                              {locale === "en" ? "Prospecting during warm-up:" : "Prospection pendant le préchauffage :"}
+                            </label>
+                            <input
+                              id={`wpl-${account.id}`}
+                              type="number"
+                              min={0}
+                              max={500}
+                              value={account.warmupProspectLimit ?? 5}
+                              onChange={(e) => setEmailAccounts(prev => prev.map(a => a.id === account.id ? { ...a, warmupProspectLimit: parseInt(e.target.value, 10) || 0 } : a))}
+                              onBlur={(e) => handleUpdateWarmupProspectLimit(account.id, parseInt(e.target.value, 10))}
+                              className="w-14 h-6 rounded border border-border bg-input px-1.5 text-[11px] font-mono text-foreground"
+                            />
+                            <span className="text-[10px] text-foreground-muted">
+                              {locale === "en" ? "/ day (0 = none)" : "/ jour (0 = aucune)"}
+                            </span>
+                            {account.status === "WARMING" && (
+                              <span className="text-[10px] text-foreground-muted ml-auto">
+                                {locale === "en" ? "Effective limit:" : "Limite effective :"} <span className="font-mono text-foreground">{limit}</span>
+                              </span>
+                            )}
                           </div>
                         </div>
                       );
@@ -3623,6 +3664,13 @@ export default function SettingsPage() {
                     updateField("automation", "autoFollowUp", v)
                   }
                   label={t("settings", "autoFollowUp")}
+                />
+                <Toggle
+                  checked={settings.automation.trackOpens === true}
+                  onChange={(v) =>
+                    updateField("automation", "trackOpens", v)
+                  }
+                  label={t("settings", "trackOpens")}
                 />
                 <Toggle
                   checked={settings.automation.autoReminder}

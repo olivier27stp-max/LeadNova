@@ -692,6 +692,8 @@ model EmailAccount {
   status          EmailAccountStatus @default(WARMING)
   warmupStartedAt DateTime?
   warmupDayNumber Int                @default(0)
+  // Prospection max par jour pendant le préchauffage (externe) ; 0 = aucune campagne
+  warmupProspectLimit Int            @default(5)
 
   // Health
   bounceCount     Int                @default(0)

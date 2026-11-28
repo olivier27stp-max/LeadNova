@@ -21,3 +21,14 @@ export function isQuebecWeekend(now: Date = new Date()): boolean {
   const day = new Intl.DateTimeFormat("en-US", { timeZone: QUEBEC_TZ, weekday: "short" }).format(now);
   return day === "Sat" || day === "Sun";
 }
+
+/**
+ * Jour de préchauffage (1 = jour du début), en jours de calendrier du Québec.
+ * Seul compteur de jours : ne dépend ni de l'heure UTC ni du nombre de passages d'une tâche.
+ */
+export function quebecWarmupDay(startedAt: Date | string | null | undefined, now: Date = new Date()): number {
+  if (!startedAt) return 0;
+  const toDay = (d: Date) => Date.parse(`${quebecDateString(d)}T00:00:00Z`);
+  const diff = Math.round((toDay(now) - toDay(new Date(startedAt))) / 86_400_000);
+  return Math.max(diff, 0) + 1;
+}
