@@ -4,6 +4,7 @@ import { sendEmail, canSendEmail, isUnverifiedGuess } from "./email-sender";
 import { logActivity } from "./activity";
 import { pickCampaignMessage, formProviderLabel } from "./form-detection";
 import { isQuebecWeekend } from "./quebec-time";
+import { missingPostalAddressFields, postalAddressError } from "./compliance";
 
 /** Limite journalière atteinte : on reporte au lendemain, même heure (au lieu de marquer SENT/FAILED). */
 function nextDaySameTime(scheduledFor: Date): Date {
@@ -128,6 +129,16 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
         const settingsData = settingsRecord?.data as Record<string, unknown> | null;
         const companySettings = (settingsData?.company || {}) as CompanySettings;
 
+        // LCAP : pas d'envoi sans adresse postale complète
+        const missingAddress = missingPostalAddressFields(companySettings);
+        if (missingAddress.length > 0) {
+          const error = postalAddressError(missingAddress);
+          await prisma.scheduledEmail.update({ where: { id: scheduled.id }, data: { status: "FAILED", error } });
+          await logActivity({ action: "campaign_sent", type: "error", title: `Campagne "${campaign.name}" non envoyée`, details: error, workspaceId: campaign.workspaceId ?? undefined, relatedEntityType: "campaign", relatedEntityId: campaign.id });
+          errors.push(`${scheduled.id}: ${error}`);
+          continue;
+        }
+
         // Use snapshot prospect IDs (saved at schedule time) — fall back to live campaign contacts
         let prospectIds: string[] = scheduled.snapshotProspectIds || [];
         if (prospectIds.length === 0) {
@@ -172,7 +183,7 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
         let stoppedByLimit = false;
 
         for (const prospect of prospects) {
-          const { allowed } = await canSendEmail();
+          const { allowed } = await canSendEmail(campaign.workspaceId);
           if (!allowed) {
             stoppedByLimit = true;
             break;
@@ -192,6 +203,10 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
           const subject = interpolate(message.subject, prospect, companySettings);
           const body = interpolate(message.body, prospect, companySettings);
           const result = await sendEmail(prospect.id, subject, body, campaign.id);
+          if (result.deferred) {
+            stoppedByLimit = true; // plus de boîte d'envoi disponible : suite demain
+            break;
+          }
           if (result.success) sent++;
           else failed++;
 
@@ -249,7 +264,7 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
 
       } else if (scheduled.prospectId && scheduled.subject && scheduled.body) {
         // Individual prospect send
-        const { allowed } = await canSendEmail();
+        const { allowed } = await canSendEmail(scheduled.workspaceId);
         if (!allowed) {
           // Limite journalière atteinte : reporté au lendemain plutôt qu'abandonné
           await prisma.scheduledEmail.update({
@@ -264,6 +279,13 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
         }
 
         const result = await sendEmail(scheduled.prospectId, scheduled.subject, scheduled.body);
+        if (result.deferred) {
+          await prisma.scheduledEmail.update({
+            where: { id: scheduled.id },
+            data: { status: "PENDING", scheduledFor: nextDaySameTime(scheduled.scheduledFor), error: result.error },
+          });
+          continue;
+        }
         await prisma.scheduledEmail.update({
           where: { id: scheduled.id },
           data: {
@@ -347,6 +369,13 @@ export async function processAutoFollowUps(): Promise<{ sent: number; errors: st
     const stopOnReply = automation.stopOnReply !== false;
     const shouldSkipWeekends = automation.skipWeekends !== false;
 
+    // LCAP : pas de relance sans adresse postale complète
+    const missingAddress = missingPostalAddressFields(companySettings);
+    if (missingAddress.length > 0) {
+      allErrors.push(`${campaign.name}: ${postalAddressError(missingAddress)}`);
+      continue;
+    }
+
     // If skipWeekends is enabled and today is a weekend, skip this campaign entirely
     if (shouldSkipWeekends && isQuebecWeekend()) continue;
 
@@ -378,7 +407,7 @@ export async function processAutoFollowUps(): Promise<{ sent: number; errors: st
         continue;
       }
 
-      const { allowed } = await canSendEmail();
+      const { allowed } = await canSendEmail(campaign.workspaceId);
       if (!allowed) {
         allErrors.push(`${campaign.name}: Limite journalière atteinte`);
         break;
@@ -415,6 +444,7 @@ export async function processAutoFollowUps(): Promise<{ sent: number; errors: st
       const subject = interpolate(template.subject, prospect, companySettings);
       const body = interpolate(template.body, prospect, companySettings);
       const result = await sendEmail(prospect.id, subject, body, campaign.id, { followUpIndex: followUpIndex + 1 });
+      if (result.deferred) break; // plus de boîte d'envoi disponible : les relances reprennent au prochain passage
 
       if (result.success) {
         sent++;

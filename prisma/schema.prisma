@@ -67,6 +67,7 @@ model Workspace {
   funnelStages       FunnelStage[]
   emailAccounts      EmailAccount[]
   slackNotifications SlackNotification[]
+  inboundMessages    InboundMessage[]
 
   @@map("workspaces")
 }
@@ -242,6 +243,7 @@ model EmailActivity {
   isFollowUp      Boolean   @default(false)
   followUpIndex   Int       @default(0)
   gmailMessageId  String?
+  messageId       String?   // Message-ID posé à l'envoi : rattache les réponses (In-Reply-To / References) et les rebonds
   openCount       Int       @default(0)
   lastOpenedAt    DateTime?
   clickCount      Int       @default(0)
@@ -262,6 +264,7 @@ model EmailActivity {
   @@index([sentAt])
   @@index([campaignId, sentAt])
   @@index([gmailMessageId])
+  @@index([messageId])
   @@index([isFollowUp])
   @@map("email_activity")
 }
@@ -769,4 +772,25 @@ model SlackNotification {
   @@index([status, createdAt])
   @@index([workspaceId, prospectId, campaignId])
   @@map("slack_notifications")
+}
+
+// Courriels entrants déjà traités (réponses, rebonds…), toutes boîtes confondues.
+// La clé (workspaceId, messageId) empêche de traiter deux fois le même message,
+// par exemple une réponse vue dans deux boîtes ou à chaque passage IMAP.
+model InboundMessage {
+  id             String    @id @default(cuid())
+  workspaceId    String
+  messageId      String
+  emailAccountId String?
+  kind           String    // reply | bounce | soft_bounce | unmatched
+  activityId     String?
+  matchedBy      String?   // message-id | sender | domain
+  receivedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, messageId])
+  @@index([workspaceId, createdAt])
+  @@map("inbound_messages")
 }

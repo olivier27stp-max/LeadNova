@@ -3,8 +3,23 @@ import { recordReplyClassification } from "@/lib/reply-classifier";
 import { prisma } from "./db";
 import { logActivity } from "./activity";
 import { decrypt, isEncrypted } from "./crypto";
+import {
+  headerValue,
+  isBounceMessage,
+  matchBounce,
+  matchReply,
+  normalizeMessageId,
+  parseBounce,
+  parseMessageIdList,
+  type SendRef,
+} from "./inbound-mail";
 
-// ─── IMAP host mapping from SMTP host ────────────────────
+// Détection des réponses et des rebonds : lit l'IMAP de CHAQUE boîte d'envoi (ACTIVE ou WARMING).
+// Les réponses arrivent dans la boîte qui a envoyé (Reply-To = cette boîte). La boîte de
+// Paramètres → Courriel n'est plus lue que pour un espace de travail sans boîte d'envoi.
+// Chaque message entrant est traité une seule fois (table inbound_messages, clé Message-ID).
+
+// ─── Configuration IMAP ──────────────────────────────────
 
 const SMTP_TO_IMAP: Record<string, { host: string; port: number }> = {
   "smtp.gmail.com": { host: "imap.gmail.com", port: 993 },
@@ -14,298 +29,388 @@ const SMTP_TO_IMAP: Record<string, { host: string; port: number }> = {
   "smtp.zoho.com": { host: "imap.zoho.com", port: 993 },
 };
 
-function resolveImapConfig(emailSettings: Record<string, string>) {
-  const smtpHost = emailSettings.smtpHost || "";
-  const mapped = SMTP_TO_IMAP[smtpHost];
+function imapHostFor(smtpHost: string): { host: string; port: number } {
+  const mapped = SMTP_TO_IMAP[smtpHost.toLowerCase()];
+  return mapped ?? { host: smtpHost.replace(/^smtp\./i, "imap."), port: 993 };
+}
 
-  const imapHost = emailSettings.imapHost || mapped?.host || smtpHost.replace("smtp.", "imap.");
-  const imapPort = parseInt(emailSettings.imapPort || String(mapped?.port || 993), 10);
-  const rawPass = emailSettings.smtpPass || "";
-  const pass = isEncrypted(rawPass) ? decrypt(rawPass) : rawPass;
+function plain(secret: string | null | undefined): string {
+  if (!secret) return "";
+  return isEncrypted(secret) ? decrypt(secret) : secret;
+}
 
+interface Mailbox {
+  /** host|user : une même boîte IMAP peut servir plusieurs comptes d'envoi */
+  key: string;
+  label: string;
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  /** Comptes d'envoi servis par cette boîte ; null = boîte principale (tous les envois) */
+  accountIds: string[] | null;
+}
+
+interface AccountRow {
+  id: string;
+  email: string;
+  smtpHost: string;
+  smtpUser: string;
+  smtpPass: string;
+  imapHost: string | null;
+  imapPort: number | null;
+  imapUser: string | null;
+  imapPass: string | null;
+}
+
+/** IMAP d'une boîte d'envoi : champs IMAP, sinon déduits du SMTP (Google Workspace : mêmes identifiants). */
+export function accountMailboxConfig(a: AccountRow): Omit<Mailbox, "key" | "accountIds"> {
+  const fallback = imapHostFor(a.smtpHost || "");
   return {
-    host: imapHost,
-    port: imapPort,
-    user: emailSettings.smtpUser || "",
-    pass,
+    label: a.email,
+    host: a.imapHost?.trim() || fallback.host,
+    port: a.imapPort || fallback.port,
+    user: a.imapUser?.trim() || a.smtpUser || a.email,
+    pass: plain(a.imapPass) || plain(a.smtpPass),
   };
 }
 
-// ─── Bounce detection ────────────────────────────────────
-
-const BOUNCE_SENDERS = [
-  "mailer-daemon",
-  "postmaster",
-  "mail-daemon",
-];
-
-const BOUNCE_SUBJECTS = [
-  "delivery status notification",
-  "undeliverable",
-  "undelivered",
-  "returned mail",
-  "delivery failure",
-  "mail delivery failed",
-  "failure notice",
-  "non remis",
-  "non livré",
-  "échec de livraison",
-];
-
-function isBounceEmail(from: string, subject: string): boolean {
-  const fromLower = from.toLowerCase();
-  const subjectLower = subject.toLowerCase();
-  if (BOUNCE_SENDERS.some((s) => fromLower.includes(s))) return true;
-  if (BOUNCE_SUBJECTS.some((s) => subjectLower.includes(s))) return true;
-  return false;
+function buildMailboxes(accounts: AccountRow[]): Mailbox[] {
+  const byKey = new Map<string, Mailbox>();
+  for (const a of accounts) {
+    const cfg = accountMailboxConfig(a);
+    const key = `${cfg.host.toLowerCase()}|${cfg.user.toLowerCase()}`;
+    const existing = byKey.get(key);
+    if (existing) existing.accountIds!.push(a.id);
+    else byKey.set(key, { ...cfg, key, accountIds: [a.id] });
+  }
+  return [...byKey.values()];
 }
 
-// ─── Main polling function ───────────────────────────────
+// ─── Client IMAP (remplaçable dans les tests) ────────────
 
-export async function pollImapForUpdates(workspaceId: string): Promise<{
+export interface FetchedEnvelope {
+  uid: number;
+  envelope?: {
+    messageId?: string;
+    inReplyTo?: string;
+    subject?: string;
+    date?: Date;
+    from?: Array<{ address?: string }>;
+  };
+  headers?: Buffer;
+}
+
+export interface ImapLike {
+  connect(): Promise<unknown>;
+  getMailboxLock(path: string): Promise<{ release(): void }>;
+  fetch(range: unknown, query: unknown): AsyncIterable<FetchedEnvelope>;
+  fetchOne(seq: string, query: unknown, opts: unknown): Promise<unknown>;
+  logout(): Promise<unknown>;
+}
+
+export type ImapFactory = (box: { host: string; port: number; user: string; pass: string }) => ImapLike;
+
+const defaultFactory: ImapFactory = (box) =>
+  new ImapFlow({
+    host: box.host,
+    port: box.port,
+    secure: box.port === 993,
+    auth: { user: box.user, pass: box.pass },
+    logger: false,
+  }) as unknown as ImapLike;
+
+// ─── Passage IMAP d'un espace de travail ─────────────────
+
+export interface PollResult {
   replies: number;
   bounces: number;
   opens: number;
   errors: string[];
-}> {
-  const settingsRow = await prisma.appSettings.findUnique({ where: { workspaceId } });
-  if (!settingsRow) return { replies: 0, bounces: 0, opens: 0, errors: ["No settings found"] };
+  mailboxes: number;
+}
 
-  const data = settingsRow.data as Record<string, unknown>;
-  const emailSettings = (data?.email || {}) as Record<string, string>;
+export interface PollOptions {
+  /** Jours de courriels entrants à relire (défaut 3 ; 30 pour un rattrapage ponctuel) */
+  days?: number;
+  imapFactory?: ImapFactory;
+}
 
-  // Skip if gmail_oauth (handled by gmail.ts polling)
-  if (emailSettings.provider === "gmail_oauth") {
-    return { replies: 0, bounces: 0, opens: 0, errors: [] };
-  }
+const SEND_WINDOW_DAYS = 30;
 
-  const imap = resolveImapConfig(emailSettings);
-  if (!imap.host || !imap.user || !imap.pass) {
-    return { replies: 0, bounces: 0, opens: 0, errors: ["IMAP credentials missing"] };
-  }
+function isUniqueViolation(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { code?: string }).code === "P2002";
+}
 
-  // Load recent sent email activities for matching (last 30 days)
-  const since = new Date();
-  since.setDate(since.getDate() - 30);
-  const recentActivities = await prisma.emailActivity.findMany({
-    where: {
-      sentAt: { gte: since },
-      campaign: { workspaceId },
-    },
-    select: {
-      id: true,
-      emailSubject: true,
-      prospectId: true,
-      replyReceived: true,
-      openedAt: true,
-      bounce: true,
-      prospect: { select: { email: true } },
-    },
-  });
-
-  // Build lookup maps: prospect email → activities, domain → activities
-  const emailToActivities = new Map<string, typeof recentActivities>();
-  const domainToActivities = new Map<string, typeof recentActivities>();
-  for (const a of recentActivities) {
-    if (a.prospect.email) {
-      const emailKey = a.prospect.email.toLowerCase();
-      const existing = emailToActivities.get(emailKey) || [];
-      existing.push(a);
-      emailToActivities.set(emailKey, existing);
-
-      const domain = emailKey.split("@")[1];
-      if (domain && !domain.includes("gmail") && !domain.includes("hotmail") && !domain.includes("yahoo") && !domain.includes("outlook")) {
-        const domainExisting = domainToActivities.get(domain) || [];
-        domainExisting.push(a);
-        domainToActivities.set(domain, domainExisting);
-      }
-    }
-  }
-
-  let replies = 0;
-  let bounces = 0;
-  const errors: string[] = [];
-
-  const client = new ImapFlow({
-    host: imap.host,
-    port: imap.port,
-    secure: imap.port === 993,
-    auth: { user: imap.user, pass: imap.pass },
-    logger: false,
-  });
-
+async function recordInbound(row: {
+  workspaceId: string;
+  messageId: string;
+  emailAccountId: string | null;
+  kind: string;
+  activityId?: string | null;
+  matchedBy?: string | null;
+  receivedAt?: Date | null;
+}): Promise<boolean> {
   try {
-    await client.connect();
+    await prisma.inboundMessage.create({ data: row });
+    return true;
+  } catch (err) {
+    if (isUniqueViolation(err)) return false; // déjà traité (autre boîte ou passage précédent)
+    throw err;
+  }
+}
 
-    // Poll INBOX for replies & bounces (last 3 days)
-    const inboxSince = new Date();
-    inboxSince.setDate(inboxSince.getDate() - 3);
+async function addToLegacyFunnel(workspaceId: string, prospectId: string) {
+  try {
+    const defaultStage = await prisma.funnelStage.findFirst({ where: { workspaceId, isDefault: true } });
+    if (!defaultStage) return;
+    const existingFp = await prisma.funnelProspect.findUnique({ where: { prospectId } });
+    if (existingFp) {
+      await prisma.funnelProspect.update({ where: { id: existingFp.id }, data: { stageId: defaultStage.id, sortOrder: 0 } });
+    } else {
+      await prisma.funnelProspect.create({ data: { stageId: defaultStage.id, prospectId, sortOrder: 0 } });
+    }
+  } catch (funnelErr) {
+    console.error("[imap] Failed to add prospect to funnel:", funnelErr);
+  }
+}
 
-    const lock = await client.getMailboxLock("INBOX");
-    const bounceUids: number[] = [];
-    const replyToClassify: Array<{ uid: number; activityId: string; prospectId: string; messageId: string | null; subject: string; from: string }> = [];
+export async function pollImapForUpdates(workspaceId: string, opts: PollOptions = {}): Promise<PollResult> {
+  const result: PollResult = { replies: 0, bounces: 0, opens: 0, errors: [], mailboxes: 0 };
+  const factory = opts.imapFactory ?? defaultFactory;
+  const days = Math.min(Math.max(opts.days ?? 3, 1), SEND_WINDOW_DAYS);
+
+  const settingsRow = await prisma.appSettings.findUnique({ where: { workspaceId } });
+  const data = (settingsRow?.data as Record<string, unknown>) || {};
+  const emailSettings = (data.email || {}) as Record<string, string>;
+  const company = (data.company || {}) as Record<string, string>;
+
+  const accounts = (await prisma.emailAccount.findMany({
+    where: { workspaceId, status: { in: ["ACTIVE", "WARMING"] } },
+    orderBy: { sortOrder: "asc" },
+  })) as unknown as AccountRow[];
+
+  let mailboxes: Mailbox[];
+  if (accounts.length > 0) {
+    mailboxes = buildMailboxes(accounts);
+  } else {
+    // Aucun compte d'envoi : ancienne boîte unique de Paramètres → Courriel
+    if (emailSettings.provider === "gmail_oauth" || (!emailSettings.smtpHost && !emailSettings.imapHost)) return result;
+    const fb = imapHostFor(emailSettings.smtpHost || "");
+    const user = emailSettings.smtpUser || "";
+    const pass = plain(emailSettings.smtpPass);
+    if (!user || !pass) return { ...result, errors: ["IMAP credentials missing"] };
+    const host = emailSettings.imapHost || fb.host;
+    mailboxes = [{ key: `${host}|${user}`, label: user, host, port: parseInt(emailSettings.imapPort || String(fb.port), 10), user, pass, accountIds: null }];
+  }
+  result.mailboxes = mailboxes.length;
+
+  // Nos propres adresses (préchauffage entre boîtes, copies internes) : jamais des réponses de prospects
+  const own = new Set(
+    [...accounts.map((a) => a.email), emailSettings.smtpUser, emailSettings.senderEmail, company.email]
+      .filter((x): x is string => !!x)
+      .map((x) => x.toLowerCase())
+  );
+
+  // Envois des 30 derniers jours de cet espace de travail
+  const since = new Date(Date.now() - SEND_WINDOW_DAYS * 86_400_000);
+  const rows = await prisma.emailActivity.findMany({
+    where: { sentAt: { gte: since }, prospect: { workspaceId } },
+    select: { id: true, prospectId: true, campaignId: true, emailAccountId: true, messageId: true, sentAt: true, prospect: { select: { email: true } } },
+  });
+  const sends: SendRef[] = rows.map((r) => ({
+    id: r.id,
+    prospectId: r.prospectId,
+    campaignId: r.campaignId,
+    emailAccountId: r.emailAccountId,
+    messageId: r.messageId,
+    sentAt: r.sentAt,
+    prospectEmail: r.prospect?.email ?? null,
+  }));
+
+  // Messages déjà traités (toutes boîtes) : on ne les retélécharge pas
+  const seenRows = await prisma.inboundMessage.findMany({
+    where: { workspaceId, createdAt: { gte: new Date(Date.now() - (SEND_WINDOW_DAYS + 5) * 86_400_000) } },
+    select: { messageId: true },
+  });
+  const seen = new Set(seenRows.map((r) => r.messageId));
+
+  const inboxSince = new Date(Date.now() - days * 86_400_000);
+  const perBox: string[] = [];
+
+  for (const box of mailboxes) {
+    let boxReplies = 0;
+    let boxBounces = 0;
+    const client = factory(box);
     try {
-      // ── Pass 1: scan envelopes for replies & collect bounce UIDs ──
-      const messages = client.fetch(
-        { since: inboxSince },
-        { envelope: true, uid: true }
-      );
+      await client.connect();
+      const lock = await client.getMailboxLock("INBOX");
+      const replies: Array<{ uid: number; mid: string; send: SendRef; matchedBy: string; subject: string; from: string; date: Date }> = [];
+      const bounces: Array<{ uid: number; mid: string; date: Date }> = [];
+      try {
+        // ── Passe 1 : enveloppes seulement ──
+        for await (const msg of client.fetch({ since: inboxSince }, { envelope: true, uid: true, headers: ["references", "content-type"] })) {
+          const env = msg.envelope;
+          if (!env) continue;
+          const date = env.date || new Date();
+          if (date < inboxSince) continue;
+          const mid = normalizeMessageId(env.messageId) ?? `uid:${box.key}:${msg.uid}`;
+          if (seen.has(mid)) continue;
+          const from = env.from?.[0]?.address?.toLowerCase() || "";
+          if (!from || own.has(from)) continue;
+          const subject = env.subject || "";
+          const rawHeaders = msg.headers ? msg.headers.toString() : "";
 
-      for await (const msg of messages) {
-        const envelope = msg.envelope;
-        if (!envelope) continue;
-
-        const fromAddr = envelope.from?.[0]?.address?.toLowerCase() || "";
-        const msgDate = envelope.date || new Date();
-        const subject = envelope.subject || "";
-
-        if (msgDate < inboxSince) continue;
-
-        // Collect bounce UIDs for second pass (body analysis)
-        if (isBounceEmail(fromAddr, subject)) {
-          bounceUids.push(msg.uid);
-          continue;
-        }
-
-        // Match reply: 1) exact email, 2) same domain (company replied from different address)
-        let matched = emailToActivities.get(fromAddr) || [];
-
-        if (matched.length === 0) {
-          const senderDomain = fromAddr.split("@")[1];
-          if (senderDomain) {
-            matched = domainToActivities.get(senderDomain) || [];
+          if (isBounceMessage(from, subject, headerValue(rawHeaders, "Content-Type"))) {
+            bounces.push({ uid: msg.uid, mid, date });
+            continue;
           }
+          const match = matchReply(
+            { inReplyTo: env.inReplyTo, references: parseMessageIdList(headerValue(rawHeaders, "References")), from, date, accountIds: box.accountIds },
+            sends
+          );
+          if (match) replies.push({ uid: msg.uid, mid, send: match.send, matchedBy: match.matchedBy, subject, from, date });
         }
 
-
-        for (const activity of matched) {
-          if (!activity.replyReceived) {
-            replyToClassify.push({
-              uid: msg.uid,
-              activityId: activity.id,
-              prospectId: activity.prospectId,
-              messageId: envelope.messageId || null,
-              subject,
-              from: fromAddr,
+        // ── Passe 2 : réponses → envoi exact, puis classement (positive, désabonnement…) ──
+        for (const r of replies) {
+          try {
+            if (seen.has(r.mid)) continue;
+            // Source d'abord : si le téléchargement échoue, le message sera repris au prochain passage
+            const fetched = await client.fetchOne(String(r.uid), { source: true }, { uid: true });
+            const rawSource = fetched ? (fetched as { source?: Buffer }).source : undefined;
+            const isNew = await recordInbound({
+              workspaceId,
+              messageId: r.mid,
+              emailAccountId: r.send.emailAccountId,
+              kind: "reply",
+              activityId: r.send.id,
+              matchedBy: r.matchedBy,
+              receivedAt: r.date,
             });
-            await prisma.emailActivity.update({
-              where: { id: activity.id },
-              data: { replyReceived: true },
-            });
+            seen.add(r.mid);
+            if (!isNew) continue;
+            await prisma.emailActivity.update({ where: { id: r.send.id }, data: { replyReceived: true } });
             await prisma.prospect.updateMany({
-              where: { id: activity.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
+              where: { id: r.send.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
               data: { status: "REPLIED" },
             });
+            await addToLegacyFunnel(workspaceId, r.send.prospectId);
+            await recordReplyClassification(r.send.id, r.send.prospectId, rawSource ? rawSource.toString() : "", workspaceId, {
+              messageId: r.mid,
+              subject: r.subject,
+              from: r.from,
+            });
+            boxReplies++;
+          } catch (err) {
+            console.error(`[imap] réponse ${box.label} :`, err instanceof Error ? err.message : err);
+          }
+        }
 
-            // Auto-add to funnel "New Replies" stage
-            try {
-              const defaultStage = await prisma.funnelStage.findFirst({
-                where: { workspaceId, isDefault: true },
+        // ── Passe 3 : rebonds asynchrones ──
+        for (const b of bounces) {
+          try {
+            if (seen.has(b.mid)) continue;
+            const fetched = await client.fetchOne(String(b.uid), { source: true }, { uid: true });
+            const raw = fetched ? (fetched as { source?: Buffer }).source?.toString() ?? "" : "";
+            const info = parseBounce(raw);
+            const send = matchBounce(info, sends, box.accountIds, raw.toLowerCase());
+            const isNew = await recordInbound({
+              workspaceId,
+              messageId: b.mid,
+              emailAccountId: send?.emailAccountId ?? box.accountIds?.[0] ?? null,
+              kind: send ? (info.hard ? "bounce" : "soft_bounce") : "unmatched",
+              activityId: send?.id ?? null,
+              matchedBy: send ? (info.originalMessageId ? "message-id" : "sender") : null,
+              receivedAt: b.date,
+            });
+            seen.add(b.mid);
+            if (!isNew || !send || !info.hard) continue;
+            await prisma.emailActivity.update({ where: { id: send.id }, data: { bounce: true } });
+            await prisma.prospect.updateMany({
+              where: { id: send.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
+              data: { status: "BOUNCED", emailStatus: "invalid" },
+            });
+            const email = send.prospectEmail?.toLowerCase();
+            if (email) {
+              await prisma.blacklist.upsert({
+                where: { workspaceId_email: { workspaceId, email } },
+                update: { reason: "hard_bounce" },
+                create: { email, reason: "hard_bounce", workspaceId },
               });
-              if (defaultStage) {
-                const existingFp = await prisma.funnelProspect.findUnique({
-                  where: { prospectId: activity.prospectId },
-                });
-                if (existingFp) {
-                  await prisma.funnelProspect.update({
-                    where: { id: existingFp.id },
-                    data: { stageId: defaultStage.id, sortOrder: 0 },
-                  });
-                } else {
-                  await prisma.funnelProspect.create({
-                    data: { stageId: defaultStage.id, prospectId: activity.prospectId, sortOrder: 0 },
-                  });
-                }
-              }
-            } catch (funnelErr) {
-              console.error("[imap] Failed to add prospect to funnel:", funnelErr);
             }
-
-            activity.replyReceived = true;
-            replies++;
+            if (send.emailAccountId) {
+              await prisma.emailAccount.update({ where: { id: send.emailAccountId }, data: { bounceCount: { increment: 1 } } });
+            }
+            boxBounces++;
+          } catch (err) {
+            console.error(`[imap] rebond ${box.label} :`, err instanceof Error ? err.message : err);
           }
         }
+      } finally {
+        lock.release();
       }
-
-      // ── Pass 1b : lire le texte des réponses pour en classer le ton ──
-      for (const r of replyToClassify) {
-        try {
-          const fetched = await client.fetchOne(String(r.uid), { source: true }, { uid: true });
-          const rawSource = fetched ? (fetched as unknown as { source?: Buffer }).source : undefined;
-          await recordReplyClassification(r.activityId, r.prospectId, rawSource ? rawSource.toString() : "", workspaceId, {
-            messageId: r.messageId,
-            subject: r.subject,
-            from: r.from,
-          });
-        } catch (err) {
-          console.error("[imap] reply classification failed:", err);
-        }
+      await client.logout();
+      // Connexion réussie : on efface une ancienne erreur IMAP
+      if (box.accountIds) {
+        await prisma.emailAccount.updateMany({ where: { id: { in: box.accountIds }, lastError: { startsWith: "IMAP" } }, data: { lastError: null } });
       }
-
-      // ── Pass 2: fetch bounce bodies to extract failing email ──
-      for (const uid of bounceUids) {
-        try {
-          const fetched = await client.fetchOne(String(uid), { source: true }, { uid: true });
-          if (!fetched) continue;
-          const rawSource = (fetched as unknown as { source?: Buffer }).source;
-          if (!rawSource) continue;
-
-          const body = rawSource.toString().toLowerCase();
-          for (const [email] of emailToActivities) {
-            if (body.includes(email)) {
-              const activities = emailToActivities.get(email) || [];
-              for (const activity of activities) {
-                if (!activity.bounce) {
-                  await prisma.emailActivity.update({
-                    where: { id: activity.id },
-                    data: { bounce: true },
-                  });
-                  await prisma.prospect.updateMany({
-                    where: { id: activity.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
-                    data: { status: "BOUNCED", emailStatus: "invalid" },
-                  });
-                  // Auto-blacklist bounced email to prevent future sends
-                  if (workspaceId) {
-                    try {
-                      await prisma.blacklist.upsert({
-                        where: { workspaceId_email: { workspaceId, email } },
-                        update: { reason: "hard_bounce" },
-                        create: { email, reason: "hard_bounce", workspaceId },
-                      });
-                    } catch {
-                      // Ignore if already blacklisted
-                    }
-                  }
-                  activity.bounce = true;
-                  bounces++;
-                }
-              }
-            }
-          }
-        } catch {
-          // Skip individual bounce parsing errors
-        }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "erreur IMAP";
+      result.errors.push(`${box.label} : ${msg}`);
+      try { await client.logout(); } catch { /* ignore */ }
+      if (box.accountIds) {
+        await prisma.emailAccount.updateMany({ where: { id: { in: box.accountIds } }, data: { lastError: `IMAP : ${msg}`.slice(0, 300) } });
       }
-    } finally {
-      lock.release();
     }
-
-    await client.logout();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "IMAP error";
-    errors.push(msg);
-    try { await client.logout(); } catch { /* ignore */ }
+    result.replies += boxReplies;
+    result.bounces += boxBounces;
+    if (boxReplies || boxBounces) perBox.push(`${box.label} : ${boxReplies} réponse(s), ${boxBounces} rebond(s)`);
   }
 
-  if (replies > 0 || bounces > 0) {
-    console.log(`[imap-poller] ${replies} réponse(s), ${bounces} bounce(s) détecté(s)`);
+  if (result.replies > 0 || result.bounces > 0 || result.errors.length > 0) {
+    console.log(`[imap-poller] ${result.replies} réponse(s), ${result.bounces} rebond(s), ${result.errors.length} boîte(s) en erreur`);
     await logActivity({
       action: "imap_poll",
-      type: "success",
+      type: result.errors.length ? "warning" : "success",
       title: "Détection email IMAP",
-      details: `${replies} réponse(s), ${bounces} bounce(s) détecté(s)`,
+      details: [`${result.replies} réponse(s), ${result.bounces} rebond(s)`, ...perBox, ...result.errors.map((e) => `Erreur — ${e}`)].join("\n"),
+      workspaceId,
     });
   }
+  return result;
+}
 
-  return { replies, bounces, opens: 0, errors };
+// ─── Tous les espaces de travail ─────────────────────────
+
+const globalPoll = globalThis as unknown as { _imapPollRunning?: boolean };
+
+/** Lit les boîtes de tous les espaces de travail. Un seul passage à la fois (pas de chevauchement). */
+export async function pollAllInboxes(opts: PollOptions = {}): Promise<{ replies: number; bounces: number; errors: string[]; skipped?: boolean }> {
+  if (globalPoll._imapPollRunning) return { replies: 0, bounces: 0, errors: [], skipped: true };
+  globalPoll._imapPollRunning = true;
+  const out = { replies: 0, bounces: 0, errors: [] as string[] };
+  try {
+    const ids = new Set<string>();
+    const accs = await prisma.emailAccount.findMany({ where: { status: { in: ["ACTIVE", "WARMING"] } }, select: { workspaceId: true } });
+    for (const a of accs) ids.add(a.workspaceId);
+    const settings = await prisma.appSettings.findMany({ where: { workspaceId: { not: null } }, select: { workspaceId: true, data: true } });
+    for (const s of settings) {
+      const email = ((s.data as Record<string, unknown>)?.email || {}) as Record<string, string>;
+      if (s.workspaceId && email.provider !== "gmail_oauth" && (email.smtpHost || email.imapHost)) ids.add(s.workspaceId);
+    }
+    for (const workspaceId of ids) {
+      try {
+        const r = await pollImapForUpdates(workspaceId, opts);
+        out.replies += r.replies;
+        out.bounces += r.bounces;
+        out.errors.push(...r.errors);
+      } catch (err) {
+        out.errors.push(`${workspaceId}: ${err instanceof Error ? err.message : "erreur"}`);
+      }
+    }
+  } finally {
+    globalPoll._imapPollRunning = false;
+  }
+  return out;
 }

@@ -172,7 +172,9 @@ const OUT_OF_OFFICE = [
 
 // « non merci » est l'instruction de désinscription de nos courriels : toujours un désabonnement.
 const UNSUBSCRIBE = [
-  /\bnon,? merci\b/, /\bno,? thanks?( you)?\b/, /retire[sz]?[- ](moi|nous)/, /enlève[sz]?[- ](moi|nous)/, /désabonn/, /desabonn/,
+  /\bnon,? merci\b/, /\bno,? thanks?( you)?\b/, /retire[sz]?[- ](moi|nous)/, /enl[eè]ve[sz]?[- ](moi|nous)/, /supprime[sz]?[- ](moi|nous)/, /désabonn/, /desabonn/,
+  /ne (plus|pas) recevoir/, /(ne )?m'envoyez plus/, /\bopt[- ]?out\b/, /do not (contact|email|e-mail)/, /don'?t (contact|email|e-mail) (me|us)/,
+  /stop (contacting|emailing|e-mailing) (me|us)/, /retire[rz]? (mon|notre) (adresse|courriel|nom)/,
   /\bunsubscribe\b/, /remove (me|us)\b/, /take (me|us) off/, /ne (plus|pas) (m'|nous )?(écrire|contacter|envoyer)/,
   /ne m'écrivez plus/, /ne me contactez plus/, /cessez de m'écrire/, /arrêtez de m'écrire/, /stop (emailing|sending)/,
   /^\s*stop\s*[.!]*\s*$/m,

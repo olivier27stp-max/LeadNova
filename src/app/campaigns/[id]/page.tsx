@@ -39,6 +39,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import CampaignReports from "@/components/CampaignReports";
 import { CityDropdown } from "@/components/ui/city-dropdown";
 import { useTranslation } from "@/components/LanguageProvider";
+import { missingPostalAddressFields } from "@/lib/compliance";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -173,6 +174,10 @@ export default function CampaignDetailPage() {
     address: "", city: "", province: "", postalCode: "", country: "",
     emailSignature: "",
   });
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // LCAP : sans adresse postale complète, aucun envoi ni activation
+  const missingAddress = settingsLoaded ? missingPostalAddressFields(companySettings) : [];
+  const addressBlocked = missingAddress.length > 0;
   const [editingLogo, setEditingLogo] = useState(false);
   const [logoUploading, setLogoUploading] = useState(false);
 
@@ -554,6 +559,7 @@ export default function CampaignDetailPage() {
         if (data?.email?.logoUrl) setLogoUrl(data.email.logoUrl);
         if (typeof data?.email?.logoEnabled === "boolean") setLogoEnabled(data.email.logoEnabled);
         if (data?.company) setCompanySettings((prev: typeof companySettings) => ({ ...prev, ...data.company }));
+        if (data) setSettingsLoaded(true);
       })
       .catch(() => {});
   }, []);
@@ -657,7 +663,14 @@ export default function CampaignDetailPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
       });
-      if (!res.ok) throw new Error("Status update failed");
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (err?.code === "POSTAL_ADDRESS_MISSING") {
+          showToast(err.error, "error");
+          return;
+        }
+        throw new Error("Status update failed");
+      }
       const updated = await res.json();
       setCampaign((prev) => (prev ? { ...prev, ...updated } : prev));
       showToast(
@@ -1204,6 +1217,18 @@ export default function CampaignDetailPage() {
         </div>
       )}
 
+      {/* LCAP : adresse postale manquante → envoi et activation bloqués */}
+      {addressBlocked && (
+        <div className="mb-4 rounded-lg px-4 py-3 text-sm flex items-center gap-3 bg-danger/10 border border-danger/30">
+          <AlertTriangle className="size-4 text-danger shrink-0" />
+          <p className="text-foreground-secondary">
+            <span className="font-medium text-danger">Envoi bloqué (LCAP) : </span>
+            l&apos;adresse postale de l&apos;entreprise est incomplète (manque : {missingAddress.join(", ")}). Chaque courriel doit la contenir.{" "}
+            <a href="/settings" className="text-accent underline font-medium">Paramètres → Entreprise</a>
+          </p>
+        </div>
+      )}
+
       {/* Missing sender email warning */}
       {!companySettings.email && (
         <div className="mb-4 rounded-lg px-4 py-3 text-sm flex items-center gap-3 bg-warning-subtle border border-warning/20">
@@ -1270,6 +1295,8 @@ export default function CampaignDetailPage() {
           <Button
             variant={campaign.status === "ACTIVE" ? "secondary" : "success"}
             onClick={handleToggleStatus}
+            disabled={campaign.status !== "ACTIVE" && addressBlocked}
+            title={campaign.status !== "ACTIVE" && addressBlocked ? "Adresse postale manquante (LCAP)" : undefined}
           >
             {campaign.status === "ACTIVE" ? <Pause /> : <Play />}
             {campaign.status === "ACTIVE" ? t("campaignDetail", "putOnPause") : t("campaigns", "activate")}
@@ -1278,7 +1305,7 @@ export default function CampaignDetailPage() {
           <div ref={sendDropdownRef} className="relative flex">
             <Button
               variant="primary"
-              disabled={sending || selectedCount === 0}
+              disabled={sending || selectedCount === 0 || addressBlocked}
               onClick={() => setShowSendConfirm(true)}
               title={selectedCount === 0 ? t("campaignDetail", "selectContactsFirst") : undefined}
               className="rounded-r-none border-r border-primary-dark/30"
@@ -1288,7 +1315,7 @@ export default function CampaignDetailPage() {
             </Button>
             <Button
               variant="primary"
-              disabled={sending || selectedCount === 0}
+              disabled={sending || selectedCount === 0 || addressBlocked}
               onClick={() => setShowSendDropdown((v) => !v)}
               className="rounded-l-none px-2"
               title={t("campaignDetail", "moreSendOptions")}

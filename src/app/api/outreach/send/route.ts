@@ -26,7 +26,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
   }
 
-  const { allowed, reason, sentToday } = await canSendEmail();
+  const { allowed, reason, sentToday } = await canSendEmail(ctx.workspaceId);
   if (!allowed) {
     return NextResponse.json(
       { error: reason, sentToday },
