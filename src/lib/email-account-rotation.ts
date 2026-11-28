@@ -145,6 +145,15 @@ export async function recordWarmupSend(accountId: string) {
   });
 }
 
+/** Courriel « Tester » d'une campagne : compte dans la journée de la boîte (sans promotion de préchauffage) */
+export async function recordTestSend(accountId: string) {
+  await prisma.emailAccount.update({
+    where: { id: accountId },
+    data: { sentToday: { increment: 1 }, totalSent: { increment: 1 }, sentTodayDate: TODAY_FORMAT(), lastUsedAt: new Date() },
+  });
+  await prisma.emailSendLog.create({ data: { emailAccountId: accountId, type: "test" } });
+}
+
 /** Calculate warm-up volume for a given day number */
 export function getWarmupVolume(dayNumber: number, dailyLimit: number): number {
   // Day 1: 5, Day 2: 10, Day 3: 15... capped at dailyLimit

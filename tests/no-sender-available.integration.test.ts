@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import nodemailer from "nodemailer";
 import { test, run } from "./helpers/harness";
 import { installFakePrisma } from "./helpers/fake-prisma";
-import { sendEmail, canSendEmail, NO_SENDER_AVAILABLE } from "../src/lib/email-sender";
+import { sendEmail, canSendEmail, sendTestFromSendingAccount, NO_SENDER_AVAILABLE } from "../src/lib/email-sender";
 import { processScheduledEmails, processAutoFollowUps, queueRemainingForTomorrow } from "../src/lib/process-scheduled-emails";
 import { quebecDateString } from "../src/lib/quebec-time";
 import { encrypt } from "../src/lib/crypto";
@@ -156,6 +156,34 @@ test("envoi manuel interrompu : contacts restants en file pour demain, puis envo
   assert.equal(rows[0].status, "SENT");
   assert.equal(sent.length, 2);
   for (const m of sent) assert.doesNotMatch(String(m.from), LUMECRM);
+});
+
+// ─── Bouton « Tester » ───
+
+const TEST_MSG = { to: "olivier.perso@example.com", subject: "[TEST] Lume", html: "<p>Bonjour</p>", text: "Bonjour" };
+
+for (const box of ["none", "paused", "full", "warming-full"] as Box[]) {
+  test(`« Tester », boîtes : ${box} → refusé, rien depuis lumecrm.net ni Resend`, async () => {
+    seed("resend", box);
+    const r = await sendTestFromSendingAccount("ws", TEST_MSG);
+    assert.deepEqual(r, { success: false, error: NO_SENDER_AVAILABLE });
+    assertNothingLeft(`Tester/${box}`);
+  });
+}
+
+test("« Tester », boîte disponible → part de la boîte d'envoi, compté dans sa journée", async () => {
+  seed("smtp", "available");
+  const r = await sendTestFromSendingAccount("ws", TEST_MSG);
+  assert.equal(r.success, true);
+  assert.equal(sent.length, 1);
+  assert.match(String(sent[0].from), /olivier@essayerlume\.com/);
+  assert.equal(sent[0].replyTo, "olivier@essayerlume.com");
+  assert.equal(transports[0].auth?.user, "olivier@essayerlume.com");
+  assert.equal(fetches.length, 0, "pas de Resend");
+  const box = db._tables.emailAccount[0];
+  assert.equal(box.sentToday, 1);
+  assert.equal(box.status, "ACTIVE");
+  assert.equal(db._tables.emailSendLog[0].type, "test");
 });
 
 // ─── Relances automatiques ───
