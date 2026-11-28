@@ -23,6 +23,8 @@ interface SenderInfo {
   replyTo?: string;
   logoUrl?: string;
   logoEnabled: boolean;
+  /** Paramètres → Automatisation → Suivi des ouvertures (défaut : désactivé → aucun pixel) */
+  trackOpens?: boolean;
   provider: "resend" | "smtp" | "gmail_oauth";
   smtp: SmtpConfig;
   companyInfo: CompanyInfo;
@@ -57,6 +59,7 @@ async function getSenderInfo(workspaceId?: string | null): Promise<SenderInfo> {
     const data = record?.data as Record<string, unknown> | null;
     const emailSettings = data?.email as Record<string, string> | null;
     const companySettings = data?.company as Record<string, string> | null;
+    const automationSettings = data?.automation as Record<string, unknown> | null;
 
     const smtp = buildSmtpConfig(emailSettings);
 
@@ -132,7 +135,9 @@ async function getSenderInfo(workspaceId?: string | null): Promise<SenderInfo> {
     // Custom tracking domain (e.g. track.clientdomain.com)
     const trackingDomain = emailSettings?.trackingDomain || undefined;
 
-    return { from, replyTo, logoUrl, logoEnabled, provider, smtp, companyInfo, workspaceId, trackingDomain };
+    const trackOpens = automationSettings?.trackOpens === true;
+
+    return { from, replyTo, logoUrl, logoEnabled, trackOpens, provider, smtp, companyInfo, workspaceId, trackingDomain };
   } catch {
     const fallbackFrom = process.env.SMTP_FROM || process.env.SMTP_USER || "";
     return { from: fallbackFrom, provider: fallbackProvider, smtp: fallbackSmtp, logoEnabled: true, companyInfo: {}, workspaceId };
@@ -248,7 +253,8 @@ function composeCampaignEmail(senderInfo: SenderInfo, body: string, trackingId: 
   const trackingBase = senderInfo.trackingDomain
     ? (senderInfo.trackingDomain.startsWith("http") ? senderInfo.trackingDomain : `https://${senderInfo.trackingDomain}`)
     : appUrl;
-  const trackingPixelUrl = trackingBase ? `${trackingBase}/api/track/open/${trackingId}` : undefined;
+  // Pixel seulement si le suivi des ouvertures est activé ; clics et désabonnement indépendants
+  const trackingPixelUrl = trackingBase && senderInfo.trackOpens ? `${trackingBase}/api/track/open/${trackingId}` : undefined;
   const unsubscribeUrl = trackingBase ? `${trackingBase}/api/track/unsubscribe/${trackingId}` : undefined;
   const trackLink = trackingBase ? (url: string) => buildClickUrl(trackingBase, trackingId, url) : undefined;
   const hasLogo = !!getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);

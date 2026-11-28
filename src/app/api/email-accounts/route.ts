@@ -29,6 +29,7 @@ export async function GET() {
         status: true,
         warmupStartedAt: true,
         warmupDayNumber: true,
+        warmupProspectLimit: true,
         bounceCount: true,
         lastError: true,
         lastUsedAt: true,

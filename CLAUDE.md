@@ -46,6 +46,8 @@ src/lib/tracking.ts      — Liens de clic signés (HMAC) ; routes publiques /ap
 src/lib/reply-classifier.ts — Ton des réponses (positive/neutre/négative/absence/désabonnement) via Claude
 src/lib/imap-poller.ts   — Réponses/rebonds : IMAP de CHAQUE boîte d'envoi (ACTIVE/WARMING ; identifiants IMAP, sinon ceux du SMTP), 5 min ; boîte de Paramètres → Courriel lue seulement sans boîte d'envoi. Dédoublonnage par Message-ID (table inbound_messages). Rattrapage : /api/cron/poll-inbox?days=30
 src/lib/inbound-mail.ts  — Rattachement réponse → envoi exact (In-Reply-To/References = EmailActivity.messageId, sinon expéditeur dans la même boîte), analyse des rebonds (5.x.x définitif → liste noire)
+src/lib/prospect-limit.ts — Limite de prospection d'une boîte : ACTIVE = limite/jour ; WARMING = min(warmupProspectLimit [défaut 5, 0 = aucune campagne], limite/jour). Passage en ACTIVE seulement à la main (Paramètres → Comptes email)
+src/lib/warmup.ts        — Préchauffage INTERNE désactivé (INTERNAL_WARMUP_ENABLED = false) : préchauffage par un service externe ; aucune tâche planifiée, code conservé
 src/lib/compliance.ts    — LCAP : adresse postale complète obligatoire (envoi, activation, planification bloqués sinon)
 src/lib/call-options.ts  — Listes du journal d'appels (résultat, qui, outil, objection, étape, raison de perte)
 src/lib/sales-stages.ts  — Étapes du pipeline (réponse positive → setting call → closing call → inscrit → payant / perdu) ; clés DEMO_* = closing call, TRIAL = inscrit

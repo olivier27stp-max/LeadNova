@@ -1,18 +1,27 @@
 import { prisma } from "@/lib/db";
-import { quebecDateString } from "@/lib/quebec-time";
+import { quebecDateString, quebecWarmupDay } from "@/lib/quebec-time";
+import { effectiveProspectLimit } from "@/lib/prospect-limit";
+
+export { effectiveProspectLimit };
 
 /**
  * Multi-sender rotation system.
  * Picks the next available EmailAccount using round-robin,
  * respecting daily limits and account status.
- * Returns null if no accounts available (falls back to single-sender).
+ * Returns null if no accounts available (the send is deferred — never the main SMTP).
+ *
+ * Préchauffage : il est fait par un service externe. Une boîte « WARMING » reste en préchauffage
+ * jusqu'à ce qu'on la passe à la main en « ACTIVE » ; sa prospection est plafonnée par
+ * warmupProspectLimit (0 = aucune campagne).
  */
+
+
 
 // Journée = heure du Québec (le serveur tourne en UTC)
 const TODAY_FORMAT = () => quebecDateString();
 
 /** Get the next available account with remaining daily capacity (round-robin by lastUsedAt).
- *  Supports both ACTIVE and WARMING accounts. WARMING accounts use progressive limits. */
+ *  ACTIVE et WARMING ; limite = effectiveProspectLimit (WARMING plafonnée, 0 = sautée). */
 export async function getNextSendingAccount(workspaceId: string) {
   const today = TODAY_FORMAT();
 
@@ -25,16 +34,12 @@ export async function getNextSendingAccount(workspaceId: string) {
   if (accounts.length === 0) return null;
 
   for (const account of accounts) {
-    // Lazy daily reset: if sentTodayDate is not today, reset counter
-    // For WARMING accounts, also advance warm-up day number
+    // Nouvelle journée (date du Québec) : compteur du jour remis à zéro, jour de préchauffage recalculé
     if (account.sentTodayDate !== today) {
       const updateData: Record<string, unknown> = { sentToday: 0, sentTodayDate: today };
-      if (account.status === "WARMING" && account.warmupStartedAt) {
-        const daysSinceStart = Math.floor(
-          (Date.now() - new Date(account.warmupStartedAt).getTime()) / 86400000
-        );
-        updateData.warmupDayNumber = daysSinceStart + 1;
-        account.warmupDayNumber = daysSinceStart + 1;
+      if (account.status === "WARMING") {
+        updateData.warmupDayNumber = quebecWarmupDay(account.warmupStartedAt);
+        account.warmupDayNumber = updateData.warmupDayNumber as number;
       }
       await prisma.emailAccount.update({
         where: { id: account.id },
@@ -43,13 +48,8 @@ export async function getNextSendingAccount(workspaceId: string) {
       account.sentToday = 0;
     }
 
-    // Calculate effective daily limit: WARMING uses progressive limits
-    const effectiveLimit = account.status === "WARMING"
-      ? getWarmupVolume(account.warmupDayNumber || 1, account.dailyLimit)
-      : account.dailyLimit;
-
-    // Check if under effective daily limit
-    if (account.sentToday < effectiveLimit) {
+    // Boîte à 0 (préchauffage sans campagne) : sautée
+    if (account.sentToday < effectiveProspectLimit(account)) {
       return account;
     }
   }
@@ -58,11 +58,11 @@ export async function getNextSendingAccount(workspaceId: string) {
   return null;
 }
 
-/** Record a send: increment counters, create log entry, auto-promote WARMING → ACTIVE */
+/** Record a send: increment counters, create log entry. Plus de passage automatique en « ACTIVE ». */
 export async function recordAccountSend(accountId: string, activityId?: string) {
   const today = TODAY_FORMAT();
 
-  const account = await prisma.emailAccount.update({
+  await prisma.emailAccount.update({
     where: { id: accountId },
     data: {
       sentToday: { increment: 1 },
@@ -71,17 +71,6 @@ export async function recordAccountSend(accountId: string, activityId?: string) 
       lastUsedAt: new Date(),
     },
   });
-
-  // Auto-promote WARMING → ACTIVE when warm-up volume reaches dailyLimit
-  if (account.status === "WARMING") {
-    const warmupVolume = getWarmupVolume(account.warmupDayNumber || 1, account.dailyLimit);
-    if (warmupVolume >= account.dailyLimit) {
-      await prisma.emailAccount.update({
-        where: { id: accountId },
-        data: { status: "ACTIVE" },
-      });
-    }
-  }
 
   await prisma.emailSendLog.create({
     data: {
@@ -186,16 +175,11 @@ export async function hasSendingCapacity(workspaceId: string): Promise<boolean> 
   const today = TODAY_FORMAT();
   const accounts = await prisma.emailAccount.findMany({
     where: { workspaceId, status: { in: ["ACTIVE", "WARMING"] } },
-    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, warmupStartedAt: true, warmupDayNumber: true },
+    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, warmupProspectLimit: true },
   });
   for (const a of accounts) {
     const sent = a.sentTodayDate === today ? a.sentToday : 0;
-    let day = a.warmupDayNumber || 1;
-    if (a.status === "WARMING" && a.warmupStartedAt && a.sentTodayDate !== today) {
-      day = Math.floor((Date.now() - new Date(a.warmupStartedAt).getTime()) / 86400000) + 1;
-    }
-    const limit = a.status === "WARMING" ? getWarmupVolume(day, a.dailyLimit) : a.dailyLimit;
-    if (sent < limit) return true;
+    if (sent < effectiveProspectLimit(a)) return true;
   }
   return false;
 }

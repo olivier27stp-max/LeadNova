@@ -672,6 +672,7 @@ export const translations = {
     automationTitle: { fr: "Automatisation", en: "Automation" },
     automationDesc: { fr: "Configurez les automatismes de la plateforme.", en: "Configure platform automations." },
     autoFollowUp: { fr: "Follow-ups automatiques", en: "Automatic follow-ups" },
+    trackOpens: { fr: "Suivi des ouvertures (image invisible dans le courriel ; désactivé = aucune image, les clics et le désabonnement restent suivis)", en: "Open tracking (invisible image in the email; off = no image, clicks and unsubscribe still tracked)" },
     autoReminder: { fr: "Relances automatiques", en: "Automatic reminders" },
     internalNotifications: { fr: "Notifications internes", en: "Internal notifications" },
     errorAlerts: { fr: "Alertes d'erreur", en: "Error alerts" },
