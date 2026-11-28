@@ -467,6 +467,8 @@ export const translations = {
     logoUpdated: { fr: "Logo mis à jour", en: "Logo updated" },
     errorUpload: { fr: "Erreur upload", en: "Upload error" },
     logoDeleted: { fr: "Logo supprimé", en: "Logo deleted" },
+    noLogo: { fr: "Aucun logo — le courriel part sans image", en: "No logo — the email is sent without an image" },
+    addLogo: { fr: "Ajouter un logo", en: "Add a logo" },
     uploading: { fr: "Upload en cours…", en: "Uploading…" },
     chooseImage: { fr: "Cliquer pour choisir une image", en: "Click to choose an image" },
     imageFormats: { fr: "PNG, JPG, SVG, WebP — max 5 Mo", en: "PNG, JPG, SVG, WebP — max 5 MB" },

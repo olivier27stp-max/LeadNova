@@ -92,7 +92,8 @@ export function wrapInEmailTemplate(
   const website = info.website || "";
   const websiteDisplay = website.replace(/^https?:\/\//, "");
   const websiteHref = website.startsWith("http") ? website : `https://${website}`;
-  const showLogo = logoEnabled !== false;
+  // Logo seulement s'il est réellement défini (voir getCampaignLogo) : sinon ni image ni bloc vide
+  const showLogo = logoEnabled === true;
 
   // ── Greeting block ──
   const greetingHtml = `
@@ -238,13 +239,22 @@ export function wrapInEmailTemplate(
 }
 
 /**
+ * Logo des courriels de campagne : pièce jointe CID seulement si le logo est activé, défini
+ * et que son fichier existe. Sinon null → le courriel part sans aucune image de logo.
+ */
+export function getCampaignLogo(logoUrl?: string, logoEnabled?: boolean): object | null {
+  if (!logoEnabled || !logoUrl) return null;
+  return getLogoAttachment(logoUrl);
+}
+
+/**
  * Returns the logo as a nodemailer inline attachment (CID).
- * Uses logoUrl from settings if provided (local path in /public), falls back to default logo.
+ * Uses logoUrl from settings (local path in /public). No logo defined → null (no default logo).
  */
 export function getLogoAttachment(logoUrl?: string): object | null {
   try {
     const logoPath = resolveLogoPath(logoUrl);
-    if (!fs.existsSync(logoPath)) return null;
+    if (!logoPath || !fs.existsSync(logoPath)) return null;
     const ext = path.extname(logoPath).slice(1) || "png";
     return {
       filename: `logo.${ext}`,
@@ -263,7 +273,7 @@ export function getLogoAttachment(logoUrl?: string): object | null {
 export function getLogoBase64DataUri(logoUrl?: string): string | null {
   try {
     const logoPath = resolveLogoPath(logoUrl);
-    if (!fs.existsSync(logoPath)) return null;
+    if (!logoPath || !fs.existsSync(logoPath)) return null;
     const ext = path.extname(logoPath).slice(1) || "png";
     const mime = ext === "svg" ? "image/svg+xml" : `image/${ext}`;
     const data = fs.readFileSync(logoPath).toString("base64");
@@ -273,11 +283,11 @@ export function getLogoBase64DataUri(logoUrl?: string): string | null {
   }
 }
 
-function resolveLogoPath(logoUrl?: string): string {
+function resolveLogoPath(logoUrl?: string): string | null {
   if (logoUrl && logoUrl.startsWith("/") && !logoUrl.startsWith("//")) {
     return path.join(process.cwd(), "public", logoUrl.slice(1));
   }
-  return path.join(process.cwd(), "public", "leadnova-logo.png");
+  return null;
 }
 
 /**

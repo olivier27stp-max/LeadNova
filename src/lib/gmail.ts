@@ -1,6 +1,5 @@
 import { google } from "googleapis";
 import { recordReplyClassification } from "@/lib/reply-classifier";
-import nodemailer from "nodemailer";
 import { prisma } from "./db";
 import { encrypt, decrypt, isEncrypted } from "./crypto";
 
@@ -151,67 +150,6 @@ async function getAuthenticatedClient(workspaceId: string) {
   }
 
   return client;
-}
-
-// ─── Send via Gmail API ──────────────────────────────────
-
-export async function sendViaGmailApi(
-  workspaceId: string,
-  to: string,
-  subject: string,
-  html: string,
-  text: string,
-  from: string,
-  replyTo?: string,
-  unsubscribeUrl?: string,
-  logoAttachment?: { filename: string; content: Buffer; contentType: string; cid: string }
-): Promise<{ gmailMessageId: string }> {
-  const client = await getAuthenticatedClient(workspaceId);
-  const gmail = google.gmail({ version: "v1", auth: client });
-
-  // Build MIME message using nodemailer as MIME builder (streamTransport)
-  const transporter = nodemailer.createTransport({ streamTransport: true });
-
-  const mailOptions: Record<string, unknown> = {
-    from,
-    to,
-    subject,
-    text,
-    html,
-    ...(replyTo ? { replyTo } : {}),
-    ...(unsubscribeUrl ? {
-      headers: {
-        "List-Unsubscribe": `<${unsubscribeUrl}>`,
-        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-      },
-    } : {}),
-  };
-
-  if (logoAttachment) {
-    mailOptions.attachments = [{
-      filename: logoAttachment.filename,
-      content: logoAttachment.content,
-      contentType: logoAttachment.contentType,
-      cid: logoAttachment.cid,
-    }];
-  }
-
-  const info = await transporter.sendMail(mailOptions);
-  const rawMessage = (info as { message: Buffer }).message;
-
-  // Base64url encode the raw MIME message
-  const encoded = Buffer.from(rawMessage)
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  const response = await gmail.users.messages.send({
-    userId: "me",
-    requestBody: { raw: encoded },
-  });
-
-  return { gmailMessageId: response.data.id || "" };
 }
 
 // ─── Poll for Bounces & Replies ──────────────────────────

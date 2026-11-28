@@ -165,8 +165,10 @@ export default function CampaignDetailPage() {
   const followUpBody = followUps[0]?.body || "";
 
   // Logo state
-  const [logoUrl, setLogoUrl] = useState("/leadnova-logo.png");
-  const [logoEnabled, setLogoEnabled] = useState(true);
+  const [logoUrl, setLogoUrl] = useState("");
+  const [logoEnabled, setLogoEnabled] = useState(false);
+  // Le logo n'apparaît dans le courriel que s'il est activé ET défini
+  const showLogo = logoEnabled && !!logoUrl;
 
   // Company settings (source of truth for preview)
   const [companySettings, setCompanySettings] = useState({
@@ -557,7 +559,8 @@ export default function CampaignDetailPage() {
       .then((data) => {
         if (data?.automation) setAutomationSettings(data.automation);
         if (data?.email?.logoUrl) setLogoUrl(data.email.logoUrl);
-        if (typeof data?.email?.logoEnabled === "boolean") setLogoEnabled(data.email.logoEnabled);
+        // Même règle que l'envoi : non réglé = activé ; le logo ne s'affiche que s'il est aussi défini
+        if (data?.email) setLogoEnabled(data.email.logoEnabled === undefined ? true : String(data.email.logoEnabled) !== "false");
         if (data?.company) setCompanySettings((prev: typeof companySettings) => ({ ...prev, ...data.company }));
         if (data) setSettingsLoaded(true);
       })
@@ -1015,7 +1018,7 @@ export default function CampaignDetailPage() {
     <span style="color:#6b7280;">${cName}</span><br>
     ${contactLine}${addressHtml}
   </td></tr>
-  ${logoEnabled ? `<tr><td style="padding:16px 32px 0 32px;">
+  ${showLogo ? `<tr><td style="padding:16px 32px 0 32px;">
     <table cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#000;border-radius:6px;overflow:hidden;">
       <tr><td align="center" style="padding:16px;">
         <img src="${logoUrl}" alt="Logo" width="120" height="120" style="display:block;width:120px;height:120px;object-fit:contain;" />
@@ -1726,7 +1729,7 @@ export default function CampaignDetailPage() {
                       {/* Logo interactif */}
                       <div className="mx-4 mb-4 mt-1">
                         <div className="bg-black rounded-md overflow-hidden">
-                          {logoEnabled ? (
+                          {showLogo ? (
                             <div className="group relative flex justify-center py-4">
                               <img
                                 src={logoUrl}
@@ -1753,13 +1756,13 @@ export default function CampaignDetailPage() {
                             </div>
                           ) : (
                             <div className="flex items-center justify-center gap-3 py-4">
-                              <span className="text-xs text-white/50">{t("campaignDetail", "logoDeleted")}</span>
+                              <span className="text-xs text-white/50">{t("campaignDetail", logoUrl ? "logoDeleted" : "noLogo")}</span>
                               <button
-                                onClick={handleLogoRestore}
+                                onClick={logoUrl ? handleLogoRestore : () => setEditingLogo(true)}
                                 className="flex items-center gap-1.5 px-3 py-1.5 bg-white/20 hover:bg-white/30 text-white text-xs rounded-md transition-colors"
                               >
                                 <ImageIcon className="size-3.5" />
-                                {t("common", "restore")}
+                                {logoUrl ? t("common", "restore") : t("campaignDetail", "addLogo")}
                               </button>
                             </div>
                           )}

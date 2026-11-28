@@ -2,12 +2,12 @@ import nodemailer from "nodemailer";
 import { buildClickUrl } from "@/lib/tracking";
 import { prisma } from "./db";
 import { DAILY_EMAIL_LIMIT, EMAIL_DELAY_MIN_SECONDS, EMAIL_DELAY_MAX_SECONDS } from "./config";
-import { wrapInEmailTemplate, getTextFooter, getLogoAttachment, type CompanyInfo } from "./email-template";
+import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "./email-template";
 import { decrypt } from "./crypto";
 import { startOfQuebecDay } from "./quebec-time";
 import { generateMessageId } from "./inbound-mail";
 import { missingPostalAddressFields, postalAddressError } from "./compliance";
-import { hasSendingCapacity } from "./email-account-rotation";
+import { hasSendingCapacity, getNextSendingAccount, recordTestSend } from "./email-account-rotation";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -155,15 +155,9 @@ async function sendViaSmtp(
   // SMTP: use CID inline attachment (file embedded in email — works offline, no public URL needed).
   // Nodemailer natively supports CID, and the template already uses src="cid:company-logo".
   const finalHtml = html;
-  let attachments: object[] = [];
-
-  if (senderInfo.logoEnabled && senderInfo.logoUrl) {
-    const logoAttachment = getLogoAttachment(senderInfo.logoUrl);
-    if (logoAttachment) {
-      // Keep src="cid:company-logo" as-is — nodemailer resolves it via the attachment CID
-      attachments = [logoAttachment];
-    }
-  }
+  // Logo défini et trouvé → pièce jointe CID ; sinon aucune pièce jointe (et pas d'<img> dans le gabarit)
+  const logo = getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
+  const attachments: object[] = logo ? [logo] : [];
 
   await transporter.sendMail({
     from: senderInfo.from,
@@ -381,7 +375,8 @@ export async function sendEmail(
     : undefined;
 
   const trackLink = trackingBase ? (url: string) => buildClickUrl(trackingBase, activity.id, url) : undefined;
-  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, senderInfo.logoEnabled, trackLink);
+  const hasLogo = !!getCampaignLogo(senderInfo.logoUrl, senderInfo.logoEnabled);
+  const html = wrapInEmailTemplate(body, senderInfo.companyInfo, trackingPixelUrl, unsubscribeUrl, hasLogo, trackLink);
   const text = body + getTextFooter(senderInfo.companyInfo, unsubscribeUrl);
 
   try {
@@ -471,43 +466,33 @@ export function getRandomDelay(): number {
   );
 }
 
-export async function sendBatch(
-  prospectIds: string[],
-  generateEmail: (prospectId: string) => Promise<{ subject: string; body: string }>
-): Promise<{ sent: number; failed: number; errors: string[] }> {
-  let sent = 0;
-  let failed = 0;
-  const errors: string[] = [];
-
-  for (const id of prospectIds) {
-    const { allowed } = await canSendEmail(); // sendEmail vérifie aussi la boîte d'envoi
-    if (!allowed) {
-      errors.push("Daily limit reached, stopping batch");
-      break;
-    }
-
-    try {
-      const { subject, body } = await generateEmail(id);
-      const result = await sendEmail(id, subject, body);
-
-      if (result.success) {
-        sent++;
-      } else {
-        failed++;
-        errors.push(`${id}: ${result.error}`);
-      }
-    } catch (error) {
-      failed++;
-      errors.push(
-        `${id}: ${error instanceof Error ? error.message : "Unknown error"}`
-      );
-    }
-
-    // Wait between emails
-    if (prospectIds.indexOf(id) < prospectIds.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, getRandomDelay()));
-    }
-  }
-
-  return { sent, failed, errors };
+/**
+ * Bouton « Tester » d'une campagne : part d'une boîte d'envoi (rotation normale), compte dans sa journée.
+ * Jamais le SMTP principal (Paramètres → Courriel) ni Resend ; sans boîte disponible → refusé.
+ */
+export async function sendTestFromSendingAccount(
+  workspaceId: string,
+  msg: { to: string; subject: string; html: string; text: string; attachments?: object[]; fallbackName?: string }
+): Promise<{ success: boolean; error?: string; from?: string }> {
+  const account = await getNextSendingAccount(workspaceId);
+  if (!account) return { success: false, error: NO_SENDER_AVAILABLE };
+  const name = account.displayName || msg.fallbackName || "";
+  const from = name ? `"${name}" <${account.email}>` : account.email;
+  const transporter = nodemailer.createTransport({
+    host: account.smtpHost,
+    port: account.smtpPort,
+    secure: account.smtpPort === 465,
+    auth: { user: account.smtpUser, pass: decrypt(account.smtpPass) || account.smtpPass },
+  });
+  await transporter.sendMail({
+    from,
+    replyTo: account.email,
+    to: msg.to,
+    subject: msg.subject,
+    text: msg.text,
+    html: msg.html,
+    attachments: msg.attachments ?? [],
+  });
+  await recordTestSend(account.id);
+  return { success: true, from: account.email };
 }

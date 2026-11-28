@@ -1,12 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { wrapInEmailTemplate, getTextFooter, getLogoAttachment, type CompanyInfo } from "@/lib/email-template";
-import { decrypt } from "@/lib/crypto";
-import nodemailer from "nodemailer";
-import { Resend } from "resend";
-import fs from "fs";
-import pathMod from "path";
+import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "@/lib/email-template";
+import { sendTestFromSendingAccount } from "@/lib/email-sender";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -111,98 +107,23 @@ export async function POST(
       ? String(emailSettings.logoEnabled) !== "false"
       : true;
 
-    const html = wrapInEmailTemplate(interpolatedBody, companyInfo, undefined, undefined, logoEnabled);
+    const logo = getCampaignLogo(logoUrl, logoEnabled);
+    const html = wrapInEmailTemplate(interpolatedBody, companyInfo, undefined, undefined, !!logo);
     const text = interpolatedBody + getTextFooter(companyInfo, undefined);
 
-    // Determine sender info
-    const contactEmail = companySettings.email || "";
-    const smtpHost = emailSettings?.smtpHost || process.env.SMTP_HOST || "";
-    const smtpPort = parseInt(emailSettings?.smtpPort || process.env.SMTP_PORT || "587", 10);
-    const smtpUser = emailSettings?.smtpUser || process.env.SMTP_USER || "";
-    const smtpPass = decrypt(emailSettings?.smtpPass || "") || process.env.SMTP_PASS || "";
-    const fromName = companySettings.name || process.env.COMPANY_NAME || "";
-    const fromEmail = contactEmail || emailSettings?.senderEmail || smtpUser || process.env.SMTP_FROM || "";
-    const from = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail;
+    const attachments: object[] = logo ? [logo] : [];
 
-    // Provider detection
-    const rawProvider = emailSettings?.provider || "";
-    let provider: "resend" | "smtp" = "smtp";
-    let finalSmtpHost = smtpHost;
-
-    if (rawProvider === "gmail") {
-      finalSmtpHost = "smtp.gmail.com";
-    } else if (rawProvider === "outlook") {
-      finalSmtpHost = "smtp.office365.com";
-    } else if (rawProvider === "resend" || (!smtpHost && process.env.RESEND_API_KEY)) {
-      provider = "resend";
-    }
-
-    if (rawProvider === "gmail" || rawProvider === "outlook" || (rawProvider === "smtp" && finalSmtpHost)) {
-      provider = "smtp";
-    }
-
-    if (provider === "resend") {
-      const apiKey = process.env.RESEND_API_KEY;
-      if (!apiKey) {
-        return NextResponse.json({ error: "RESEND_API_KEY non configurée" }, { status: 500 });
-      }
-      const resend = new Resend(apiKey);
-
-      // Handle logo for Resend (public URL approach)
-      let finalHtml = html;
-      if (logoEnabled && logoUrl) {
-        const appUrl = process.env.APP_URL
-          || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null);
-        if (appUrl) {
-          const base = appUrl.endsWith("/") ? appUrl.slice(0, -1) : appUrl;
-          const path = logoUrl.startsWith("/") ? logoUrl : `/${logoUrl}`;
-          finalHtml = html.replace(/src="cid:company-logo"/g, `src="${base}${path}"`);
-        }
-      }
-
-      const freeMailDomains = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "aol.com"];
-      const domain = contactEmail.split("@")[1] || "";
-      const isFreeMail = !contactEmail || freeMailDomains.includes(domain.toLowerCase());
-      const resendFrom = isFreeMail
-        ? `${fromName || "LeadNova"} <onboarding@resend.dev>`
-        : from;
-
-      await resend.emails.send({
-        from: resendFrom,
-        to,
-        subject: interpolatedSubject,
-        html: finalHtml,
-        text,
-        replyTo: contactEmail || undefined,
-      });
-    } else {
-      // SMTP
-      const transporter = nodemailer.createTransport({
-        host: finalSmtpHost || smtpHost,
-        port: smtpPort,
-        secure: smtpPort === 465,
-        auth: { user: smtpUser, pass: smtpPass },
-      });
-
-      let finalHtml = html;
-      const attachments: object[] = [];
-
-      if (logoEnabled && logoUrl) {
-        const logoAttachment = getLogoAttachment(logoUrl);
-        if (logoAttachment) {
-          attachments.push(logoAttachment);
-        }
-      }
-
-      await transporter.sendMail({
-        from,
-        replyTo: contactEmail || undefined,
-        to,
-        subject: interpolatedSubject,
-        text,
-        html: finalHtml,
-        attachments,
-      });
+    // Expéditeur = une boîte d'envoi (rotation normale) ; jamais le SMTP principal ni Resend
+    const result = await sendTestFromSendingAccount(ctx.workspaceId, {
+      to,
+      subject: interpolatedSubject,
+      html,
+      text,
+      attachments,
+      fallbackName: companySettings.name,
+    });
+    if (!result.success) {
+      return NextResponse.json({ error: result.error }, { status: 409 });
     }
 
     return NextResponse.json({ success: true });
