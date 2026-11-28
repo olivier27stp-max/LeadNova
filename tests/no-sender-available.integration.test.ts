@@ -160,7 +160,7 @@ test("envoi manuel interrompu : contacts restants en file pour demain, puis envo
 
 // ─── Bouton « Tester » ───
 
-const TEST_MSG = { to: "olivier.perso@example.com", subject: "[TEST] Lume", html: "<p>Bonjour</p>", text: "Bonjour" };
+const TEST_MSG = { to: "olivier.perso@example.com", subject: "[TEST] Lume", body: "Bonjour Acme Corp,\n\nUn mot rapide." };
 
 for (const box of ["none", "paused", "full", "warming-full"] as Box[]) {
   test(`« Tester », boîtes : ${box} → refusé, rien depuis lumecrm.net ni Resend`, async () => {
@@ -170,6 +170,40 @@ for (const box of ["none", "paused", "full", "warming-full"] as Box[]) {
     assertNothingLeft(`Tester/${box}`);
   });
 }
+
+test("« Tester » = courriel de campagne : mêmes From, Reply-To, en-têtes, pied et désabonnement", async () => {
+  seed("resend", "available");
+  const body = "Bonjour Gestion JT,\n\nUn mot rapide : www.lumecrm.ca";
+  const campaign = await sendEmail("p1", "Lume", body, "c1");
+  assert.equal(campaign.success, true);
+  const test = await sendTestFromSendingAccount("ws", { to: "olivier.perso@example.com", subject: "[TEST] Lume", body });
+  assert.equal(test.success, true);
+  assert.equal(sent.length, 2);
+  const [c, t] = sent;
+  assert.equal(t.from, c.from);
+  assert.equal(t.replyTo, c.replyTo);
+  assert.deepEqual(Object.keys(t.headers as object).sort(), Object.keys(c.headers as object).sort());
+  assert.match(String((t.headers as Record<string, string>)["List-Unsubscribe"]), /^<https:\/\/app\.leadnova\.test\/api\/track\/unsubscribe\/test-/);
+  assert.match(String(t.messageId), /^<lume\..+@essayerlume\.com>$/);
+  assert.deepEqual(t.attachments, c.attachments);
+  // Même HTML et même texte, à l'identifiant de suivi près
+  const norm = (x: unknown) => String(x).replace(/\/api\/track\/(open|unsubscribe|click)\/[^/"?\s>]+/g, "/api/track/$1/ID").replace(/((?:\?|&amp;|&)(?:u|s)=)[^&"\s]+/g, "$1X");
+  assert.equal(norm(t.html), norm(c.html));
+  assert.equal(norm(t.text), norm(c.text));
+  for (const m of sent) assert.doesNotMatch(String(m.from) + String(m.replyTo), /resend\.dev|lumecrm\.net/i);
+  assert.equal(fetches.length, 0, "pas de Resend");
+  assert.equal(db._tables.emailActivity.length, 1, "le test ne crée pas d'envoi de campagne");
+});
+
+test("« Tester » : adresse postale incomplète → refusé comme une campagne (LCAP)", async () => {
+  seed("smtp", "available");
+  const company = (db._tables.appSettings[0].data as Record<string, Record<string, string>>).company;
+  company.address = "";
+  const r = await sendTestFromSendingAccount("ws", TEST_MSG);
+  assert.equal(r.success, false);
+  assert.match(String(r.error), /LCAP.*adresse/);
+  assertNothingLeft("Tester/LCAP");
+});
 
 test("« Tester », boîte disponible → part de la boîte d'envoi, compté dans sa journée", async () => {
   seed("smtp", "available");

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "@/lib/email-template";
 import { sendTestFromSendingAccount } from "@/lib/email-sender";
 
 // ─── Types ───────────────────────────────────────────────
@@ -82,51 +81,23 @@ export async function POST(
     });
     const settingsData = settingsRecord?.data as Record<string, unknown> | null;
     const companySettings = (settingsData?.company || {}) as CompanySettings;
-    const emailSettings = (settingsData?.email || {}) as Record<string, string>;
 
-    // Interpolate with sample data
+    // Données d'exemple (« Acme Corp »), puis envoi identique à une vraie campagne
     const interpolatedSubject = "[TEST] " + interpolate(subject, companySettings);
     const interpolatedBody = interpolate(body, companySettings);
 
-    // Build company info for template
-    const companyInfo: CompanyInfo = {
-      name: companySettings.name || undefined,
-      email: companySettings.email || undefined,
-      phone: companySettings.phone || undefined,
-      website: companySettings.website || undefined,
-      address: companySettings.address || undefined,
-      city: companySettings.city || undefined,
-      province: companySettings.province || undefined,
-      postalCode: companySettings.postalCode || undefined,
-      country: companySettings.country || undefined,
-      emailSignature: companySettings.emailSignature || undefined,
-    };
-
-    const logoUrl = emailSettings?.logoUrl || undefined;
-    const logoEnabled = emailSettings?.logoEnabled !== undefined
-      ? String(emailSettings.logoEnabled) !== "false"
-      : true;
-
-    const logo = getCampaignLogo(logoUrl, logoEnabled);
-    const html = wrapInEmailTemplate(interpolatedBody, companyInfo, undefined, undefined, !!logo);
-    const text = interpolatedBody + getTextFooter(companyInfo, undefined);
-
-    const attachments: object[] = logo ? [logo] : [];
-
-    // Expéditeur = une boîte d'envoi (rotation normale) ; jamais le SMTP principal ni Resend
+    // Boîte d'envoi (rotation normale), même From / Reply-To / en-têtes / pied / désabonnement qu'une
+    // campagne ; jamais le SMTP principal ni Resend
     const result = await sendTestFromSendingAccount(ctx.workspaceId, {
       to,
       subject: interpolatedSubject,
-      html,
-      text,
-      attachments,
-      fallbackName: companySettings.name,
+      body: interpolatedBody,
     });
     if (!result.success) {
       return NextResponse.json({ error: result.error }, { status: 409 });
     }
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, from: result.from });
   } catch (error) {
     console.error("Test email error:", error);
     return handleWorkspaceError(error);
