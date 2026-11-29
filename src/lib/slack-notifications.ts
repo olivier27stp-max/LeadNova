@@ -440,7 +440,7 @@ async function buildMessageFor(
   // Isolation : le prospect doit appartenir à l'espace de travail de la notification
   const prospect = await prisma.prospect.findFirst({
     where: { id: n.prospectId, workspaceId: n.workspaceId },
-    select: { id: true, companyName: true, ownerName: true, email: true },
+    select: { id: true, companyName: true, ownerName: true, email: true, phone: true },
   });
   if (!prospect) return null;
   const campaign = n.campaignId
@@ -465,11 +465,15 @@ async function buildMessageFor(
     prospectName: prospect.ownerName,
     companyName: prospect.companyName,
     email: prospect.email,
+    phone: prospect.phone,
     campaignName: campaign?.name ?? null,
     mailbox,
     excerpt: includeExcerpt ? p.excerpt ?? null : null,
     category: isReplyCategory(p.category) ? p.category : n.event === "manual_positive" ? "positive" : null,
     confidence: typeof p.confidence === "number" ? p.confidence : null,
-    link: appLink(`/prospects?open=${encodeURIComponent(prospect.id)}`),
+    // Réponse positive : lien direct vers sa carte dans le Pipeline (colonne « Réponse positive »)
+    ...(n.event === "positive_reply" || n.event === "manual_positive"
+      ? { link: appLink(`/funnel?open=${encodeURIComponent(prospect.id)}`), linkLabel: "Ouvrir dans le Pipeline" }
+      : { link: appLink(`/prospects?open=${encodeURIComponent(prospect.id)}`) }),
   });
 }
