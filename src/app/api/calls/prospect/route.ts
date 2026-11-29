@@ -1,8 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { applyCallInfo, isCallInfo, saveCallDetails } from "@/lib/call-info";
+import { applyCallInfo, callCard, isCallInfo, saveCallDetails, setCallFavorite } from "@/lib/call-info";
 
-// PATCH /api/calls/prospect — { prospectId, callInfo?: FOLLOW_UP|DEMO_BOOKED|NOT_INTERESTED|CLOSED|null, callDetails?: string }
+// GET /api/calls/prospect?id= — fiche d'appel (infos, courriels envoyés et réponses, appels précédents)
+export async function GET(request: NextRequest) {
+  try {
+    const ctx = await requireWorkspaceContext();
+    const id = request.nextUrl.searchParams.get("id");
+    const card = id ? await callCard(ctx.workspaceId, id) : null;
+    if (!card) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
+    return NextResponse.json(card);
+  } catch (error) {
+    return handleWorkspaceError(error);
+  }
+}
+
+// PATCH /api/calls/prospect — { prospectId, callInfo?: FOLLOW_UP|DEMO_BOOKED|NOT_INTERESTED|CLOSED|null, callDetails?: string, callFavorite?: boolean }
 export async function PATCH(request: NextRequest) {
   try {
     const ctx = await requireWorkspaceContext();
@@ -19,6 +32,11 @@ export async function PATCH(request: NextRequest) {
     }
     if (typeof body.callDetails === "string") {
       const r = await saveCallDetails({ workspaceId: ctx.workspaceId, prospectId: body.prospectId, details: body.callDetails });
+      if (!r) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
+      Object.assign(out, r);
+    }
+    if (typeof body.callFavorite === "boolean") {
+      const r = await setCallFavorite({ workspaceId: ctx.workspaceId, prospectId: body.prospectId, favorite: body.callFavorite });
       if (!r) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
       Object.assign(out, r);
     }

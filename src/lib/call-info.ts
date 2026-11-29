@@ -67,3 +67,43 @@ export async function saveCallDetails(o: { workspaceId: string; prospectId: stri
   });
   return r.count > 0 ? { callDetails: text || null } : null;
 }
+
+/** Étoile « favori » de la page Appels. */
+export async function setCallFavorite(o: { workspaceId: string; prospectId: string; favorite: boolean }) {
+  const r = await prisma.prospect.updateMany({
+    where: { id: o.prospectId, workspaceId: o.workspaceId },
+    data: { callFavorite: o.favorite },
+  });
+  return r.count > 0 ? { callFavorite: o.favorite } : null;
+}
+
+/** Fiche d'appel : tout ce qu'il faut voir pendant l'appel (infos, courriels envoyés, réponse, appels précédents). */
+export async function callCard(workspaceId: string, prospectId: string) {
+  const p = await prisma.prospect.findFirst({
+    where: { id: prospectId, workspaceId },
+    select: {
+      id: true, companyName: true, industry: true, city: true, address: true, phone: true, website: true, email: true,
+      googleMapsUrl: true, ownerName: true, ownerRole: true, reviewCount: true, emailStatus: true, notes: true,
+      salesStage: true, status: true, currentTool: true, employeeCount: true, competitorCrm: true,
+      callInfo: true, callDetails: true, callFavorite: true, callbackAt: true, lastReplySentiment: true,
+      emailOpenCount: true, emailClickCount: true, siteVisitCount: true,
+    },
+  });
+  if (!p) return null;
+  const emails = await prisma.emailActivity.findMany({
+    where: { prospectId: p.id },
+    orderBy: { sentAt: "desc" },
+    take: 10,
+    select: {
+      id: true, sentAt: true, emailSubject: true, isFollowUp: true, followUpIndex: true, openCount: true, clickCount: true,
+      repliedAt: true, replySentiment: true, replySnippet: true, campaign: { select: { name: true } },
+    },
+  });
+  const calls = await prisma.callLog.findMany({
+    where: { prospectId: p.id },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    select: { id: true, createdAt: true, outcome: true, whoAnswered: true, notes: true },
+  });
+  return { prospect: p, emails, calls };
+}

@@ -4,10 +4,12 @@
 // Colonnes : Entreprise, Ville, Courriel, Numéro, Avis, Statut courriel, Appels (aucune réponse / une réponse),
 // Info (follow up, booked demo, not interested, closed → Pipeline) et Détails (texte libre).
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Phone, Search } from "lucide-react";
+import { Phone, Search, Star } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CALL_INFO, CONNECTED_OUTCOMES, NO_ANSWER_OUTCOMES, type CallInfo } from "@/lib/call-options";
 import { ToastContainer } from "@/components/ui/toast";
+import { CallPanel } from "./CallPanel";
+import { useDialer, type Dialer } from "./dialer";
 
 const LAST_CAMPAIGN_KEY = "leadnova.calls.lastCampaign";
 
@@ -28,6 +30,7 @@ export interface CallRow {
   lastCallOutcome: string | null;
   callInfo: CallInfo | null;
   callDetails: string | null;
+  callFavorite: boolean;
   callCount: number;
 }
 
@@ -77,20 +80,28 @@ function DetailsCell({ value, onSave }: { value: string | null; onSave: (v: stri
 }
 
 const Row = memo(function Row({
-  r, index, onCall, onInfo, onDetails,
+  r, index, active, onCall, onInfo, onDetails, onFavorite, onOpen, onDial,
 }: {
-  r: CallRow; index: number;
+  r: CallRow; index: number; active: boolean;
   onCall: (id: string, answered: boolean) => void;
   onInfo: (id: string, info: CallInfo | null) => void;
   onDetails: (id: string, text: string) => void;
+  onFavorite: (id: string) => void;
+  onOpen: (id: string) => void;
+  onDial: (id: string) => void;
 }) {
   const answer = answerOf(r.lastCallOutcome);
   const status = EMAIL_STATUS[r.emailStatus || "unknown"] ?? EMAIL_STATUS.unknown;
   return (
-    <tr className="border-b border-border last:border-b-0 hover:bg-background-subtle/40 align-top">
+    <tr className={cn("border-b border-border last:border-b-0 hover:bg-background-subtle/40 align-top", active && "bg-primary-subtle/50")}>
       <td className="px-2 py-2 text-[11px] text-foreground-muted tabular-nums">{index + 1}</td>
+      <td className="px-1 py-1.5">
+        <button type="button" onClick={() => onFavorite(r.id)} className="rounded p-1 hover:bg-background-subtle" title={r.callFavorite ? "Retirer des favoris" : "Ajouter aux favoris"}>
+          <Star className={cn("size-4", r.callFavorite ? "fill-warning text-warning" : "text-foreground-muted/60")} />
+        </button>
+      </td>
       <td className="px-2 py-2">
-        <div className="text-sm font-medium text-foreground leading-tight">{r.companyName}</div>
+        <button type="button" onClick={() => onOpen(r.id)} className="text-left text-sm font-medium text-foreground leading-tight hover:text-primary hover:underline">{r.companyName}</button>
         {r.ownerName && <div className="text-[11px] text-foreground-muted">{r.ownerName}</div>}
       </td>
       <td className="px-2 py-2 text-xs text-foreground-secondary">{r.city || "—"}</td>
@@ -99,9 +110,18 @@ const Row = memo(function Row({
       </td>
       <td className="px-2 py-2 text-xs whitespace-nowrap">
         {r.phone ? (
-          <a href={`tel:${r.phone.replace(/[^\d+]/g, "")}`} className="inline-flex items-center gap-1 text-primary hover:underline">
-            <Phone className="size-3" />{r.phone}
-          </a>
+          <span className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onDial(r.id)}
+              className="inline-flex items-center justify-center rounded-full bg-success/15 p-1.5 text-success hover:bg-success hover:text-white"
+              title="Appeler (ouvre la fiche)"
+              aria-label={`Appeler ${r.companyName}`}
+            >
+              <Phone className="size-3.5" />
+            </button>
+            <span className="text-foreground-secondary">{r.phone}</span>
+          </span>
         ) : "—"}
       </td>
       <td className="px-2 py-2 text-xs tabular-nums text-foreground-secondary text-right">{r.reviewCount ?? "—"}</td>
@@ -170,6 +190,10 @@ export function CallsTable() {
   const [loading, setLoading] = useState(false);
   const [q, setQ] = useState("");
   const [onlyPhone, setOnlyPhone] = useState(true);
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const dialer: Dialer = useDialer();
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
 
@@ -215,6 +239,23 @@ export function CallsTable() {
     if (!res?.ok) {
       if (before) patchRow(id, before);
       showToast("Appel non enregistré", "error");
+      return;
+    }
+    setReloadKey((k) => k + 1); // la fiche ouverte recharge ses appels précédents
+  }, [showToast]);
+
+  const onFavorite = useCallback(async (id: string) => {
+    const before = rowsRef.current.find((r) => r.id === id);
+    if (!before) return;
+    patchRow(id, { callFavorite: !before.callFavorite });
+    const res = await fetch("/api/calls/prospect", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prospectId: id, callFavorite: !before.callFavorite }),
+    }).catch(() => null);
+    if (!res?.ok) {
+      patchRow(id, { callFavorite: before.callFavorite });
+      showToast("Favori non enregistré", "error");
     }
   }, [showToast]);
 
@@ -252,10 +293,34 @@ export function CallsTable() {
     const needle = q.trim().toLowerCase();
     return rows.filter((r) => {
       if (onlyPhone && !r.phone) return false;
+      if (onlyFavorites && !r.callFavorite) return false;
       if (!needle) return true;
       return [r.companyName, r.ownerName, r.city, r.email, r.phone].some((v) => v?.toLowerCase().includes(needle));
     });
-  }, [rows, q, onlyPhone]);
+  }, [rows, q, onlyPhone, onlyFavorites]);
+
+  // Fiche d'appel : 📞 ouvre la fiche et compose ; l'entreprise ouvre la fiche sans composer
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const onOpen = useCallback((id: string) => setOpenId(id), []);
+  const onDial = useCallback((id: string) => {
+    const r = rowsRef.current.find((x) => x.id === id);
+    setOpenId(id);
+    if (r?.phone) dialer.call(r.phone);
+  }, [dialer]);
+  const openIndex = openId ? visible.findIndex((r) => r.id === openId) : -1;
+  const openRow = openId ? rows.find((r) => r.id === openId) ?? null : null;
+  const goTo = useCallback((delta: number) => {
+    const list = visibleRef.current;
+    setOpenId((cur) => {
+      const i = cur ? list.findIndex((r) => r.id === cur) : -1;
+      const next = list[Math.min(Math.max(i + delta, 0), list.length - 1)];
+      return next ? next.id : cur;
+    });
+  }, []);
+  const onPrev = useCallback(() => goTo(-1), [goTo]);
+  const onNext = useCallback(() => goTo(1), [goTo]);
+  const onClose = useCallback(() => setOpenId(null), []);
 
   const campaignLabel = campaign === "" ? "Toutes les campagnes" : campaign === "none" ? "Aucune campagne"
     : (() => { const c = campaigns.find((x) => x.id === campaign); return c ? `#${c.number} — ${c.name}` : "Campagne"; })();
@@ -325,6 +390,10 @@ export function CallsTable() {
           <input type="checkbox" checked={onlyPhone} onChange={(e) => setOnlyPhone(e.target.checked)} className="accent-primary" />
           Avec numéro seulement
         </label>
+        <label className="flex items-center gap-1.5 text-xs text-foreground-secondary cursor-pointer">
+          <input type="checkbox" checked={onlyFavorites} onChange={(e) => setOnlyFavorites(e.target.checked)} className="accent-primary" />
+          <Star className="size-3.5 fill-warning text-warning" />Favoris seulement
+        </label>
         <span className="ml-auto text-xs text-foreground-muted">
           {campaign !== null && `${campaignLabel} · `}{visible.length} prospect{visible.length > 1 ? "s" : ""}
         </span>
@@ -335,6 +404,7 @@ export function CallsTable() {
           <thead className="bg-background-subtle text-[11px] uppercase tracking-wide text-foreground-muted">
             <tr>
               <th className="px-2 py-2 w-8">#</th>
+              <th className="px-1 py-2 w-8" aria-label="Favori"><Star className="size-3.5" /></th>
               <th className="px-2 py-2">Entreprise</th>
               <th className="px-2 py-2">Ville</th>
               <th className="px-2 py-2">Courriel</th>
@@ -348,17 +418,37 @@ export function CallsTable() {
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={10} className="px-3 py-10 text-center text-sm text-foreground-muted">Chargement…</td></tr>
+              <tr><td colSpan={11} className="px-3 py-10 text-center text-sm text-foreground-muted">Chargement…</td></tr>
             ) : visible.length === 0 ? (
-              <tr><td colSpan={10} className="px-3 py-10 text-center text-sm text-foreground-muted">
+              <tr><td colSpan={11} className="px-3 py-10 text-center text-sm text-foreground-muted">
                 {campaign === null ? "Choisis une campagne." : onlyPhone && rows.length > 0 ? "Aucun prospect avec un numéro (décoche « Avec numéro seulement »)." : "Aucun prospect."}
               </td></tr>
             ) : (
-              visible.map((r, i) => <Row key={r.id} r={r} index={i} onCall={onCall} onInfo={onInfo} onDetails={onDetails} />)
+              visible.map((r, i) => (
+                <Row key={r.id} r={r} index={i} active={r.id === openId} onCall={onCall} onInfo={onInfo} onDetails={onDetails} onFavorite={onFavorite} onOpen={onOpen} onDial={onDial} />
+              ))
             )}
           </tbody>
         </table>
       </div>
+
+      {openRow && (
+        <CallPanel
+          key={openRow.id}
+          row={openRow}
+          position={openIndex >= 0 ? openIndex : 0}
+          total={visible.length}
+          dialer={dialer}
+          onPrev={onPrev}
+          onNext={onNext}
+          onClose={onClose}
+          onCall={onCall}
+          onInfo={onInfo}
+          onDetails={onDetails}
+          onFavorite={onFavorite}
+          reloadKey={reloadKey}
+        />
+      )}
     </div>
   );
 }

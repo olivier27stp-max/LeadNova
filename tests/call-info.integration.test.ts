@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test, run } from "./helpers/harness";
 import { installFakePrisma } from "./helpers/fake-prisma";
-import { applyCallInfo, isCallInfo, saveCallDetails } from "../src/lib/call-info";
+import { applyCallInfo, callCard, isCallInfo, saveCallDetails, setCallFavorite } from "../src/lib/call-info";
 
 const db = installFakePrisma();
 
@@ -100,4 +100,29 @@ test("Détails : texte enregistré (2000 caractères max), vide = effacé ; vale
   assert.equal(isCallInfo("WON"), false);
 });
 
-run("Page Appels : Info → Pipeline, Détails");
+test("favori : l'étoile se remplit et se vide ; jamais sur un prospect d'un autre compte", async () => {
+  reset();
+  assert.deepEqual(await setCallFavorite({ workspaceId: "ws", prospectId: "p1", favorite: true }), { callFavorite: true });
+  assert.equal(p1().callFavorite, true);
+  await setCallFavorite({ workspaceId: "ws", prospectId: "p1", favorite: false });
+  assert.equal(p1().callFavorite, false);
+  assert.equal(await setCallFavorite({ workspaceId: "ws", prospectId: "pX", favorite: true }), null);
+  assert.equal(db._tables.prospect[1].callFavorite, undefined);
+});
+
+test("fiche d'appel : infos, courriels (réponse incluse) et appels précédents ; rien pour un autre compte", async () => {
+  reset({ phone: "514-555-0199" });
+  db._tables.campaign = [{ id: "c1", workspaceId: "ws", name: "Lavage 3 ans et moins" }];
+  db._tables.emailActivity = [
+    { id: "e1", prospectId: "p1", campaignId: "c1", sentAt: new Date("2026-11-30T14:00:00Z"), emailSubject: "Lume", isFollowUp: false, followUpIndex: 0, openCount: 2, clickCount: 1, replySentiment: "positive", replySnippet: "Oui, appelez-moi" },
+  ];
+  db._tables.callLog = [{ id: "k1", prospectId: "p1", workspaceId: "ws", createdAt: new Date(), outcome: "NO_ANSWER", whoAnswered: null, notes: null }];
+  const card = await callCard("ws", "p1");
+  assert.equal(card?.prospect.companyName, "Lavage Pro");
+  assert.equal(card?.emails.length, 1);
+  assert.equal(card?.emails[0].replySnippet, "Oui, appelez-moi");
+  assert.equal(card?.calls.length, 1);
+  assert.equal(await callCard("ws", "pX"), null);
+});
+
+run("Page Appels : Info → Pipeline, Détails, favoris, fiche d'appel");
