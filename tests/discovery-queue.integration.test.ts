@@ -11,7 +11,7 @@ import { installFakePrisma, uniqueError } from "./helpers/fake-prisma";
 import { installFakeMaps, roofingWorld } from "./helpers/fake-maps";
 import {
   enqueueDiscovery, enqueueBenchmark, runDiscoveryWorker, cancelDiscovery, getDiscoveryProgress,
-  DiscoveryConflictError, TASK_LEASE_MS,
+  DiscoveryConflictError, TASK_LEASE_MS, finalizeJob,
 } from "../src/lib/discovery-queue";
 import {
   searchCity, processCity, createProspectFromResult, findExistingProspect, likeLiteral, ECONOMIC_PLAN,
@@ -239,6 +239,57 @@ test("repêchage : un rejet devient un prospect", async () => {
   const p = prospects().find((x) => x.id === saved?.id);
   assert.equal(p?.searchCity, "Drummondville");
   assert.equal(p?.googlePlaceId, "place_x");
+});
+
+test("finalisation reprise après une panne de base : rattachement et journal une seule fois, chiffres gardés", async () => {
+  reset();
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, campaignId: "c1", start: false });
+    // Tout est fait (campagne, journal) ; la dernière écriture de la finalisation tombe sur une panne passagère
+    let broke = false;
+    db._after["discoveryJob.findUnique"] = (a) => {
+      const sel = (a as { select?: Record<string, unknown> })?.select;
+      if (!broke && job().status === "FINALIZING" && sel && Object.keys(sel).join() === "cancelRequested") {
+        broke = true;
+        db._failOnce["discoveryJob.updateMany"] = new Error("Can't reach database server");
+      }
+    };
+    try {
+      await runDiscoveryWorker();
+    } finally {
+      delete db._after["discoveryJob.findUnique"];
+      delete db._failOnce["discoveryJob.updateMany"];
+    }
+    assert.ok(broke, "la panne a eu lieu");
+    assert.equal(job().status, "FINALIZING", "reprise plus tard");
+    const attached = inCampaign("c1").length;
+    assert.ok(attached > 0);
+    // Reprise (planificateur, autre serveur) une fois le bail passé
+    await finalizeJob(job().id as string, new Date(Date.now() + 5 * 60_000));
+    assert.equal(job().status, "DONE");
+    const logs = (action: string) => (db._tables.activityLog ?? []).filter((l) => l.action === action).length;
+    assert.equal(logs("campaign_contacts_added"), 1, "« ajoutés à la campagne » une seule fois");
+    assert.equal(logs("discovery_completed"), 1, "« Découverte terminée » une seule fois");
+    assert.equal((job().result as { addedToCampaign: number }).addedToCampaign, attached, "le chiffre réel est gardé (pas 0)");
+    assert.equal(inCampaign("c1").length, attached);
+  } finally {
+    maps.restore();
+  }
+});
+
+test("même entreprise Google enregistrée entre-temps sous un autre nom : retrouvée, jamais en double ni prise pour une archivée", async () => {
+  reset();
+  const data: SearchResult = { companyName: "Rénovations Gagné inc.", city: "Drummondville", searchCity: "Drummondville", industry: "Couvreur", source: "outscraper", placeId: "place_g" };
+  // Un repêchage (ou une autre ville) l'a déjà créée avec le nom brut de Google
+  const first = await createProspectFromResult(data, { workspaceId: "ws" });
+  // La ville en cours l'enregistre sous le nom nettoyé par l'IA
+  const second = await createProspectFromResult(data, { workspaceId: "ws", name: "Rénovations Gagné" });
+  assert.deepEqual(second, { id: first!.id, created: false });
+  assert.equal(prospects().filter((x) => x.googlePlaceId === "place_g").length, 1);
+  // Archivée : jamais remise dans la liste
+  prospects().find((x) => x.id === first!.id)!.archivedAt = new Date();
+  assert.equal(await createProspectFromResult(data, { workspaceId: "ws", name: "Gagné Rénovations" }), null);
 });
 
 test("banc d'essai : avant et après sur les mêmes réponses de Google, rien d'enregistré dans la liste", async () => {
@@ -545,7 +596,10 @@ test("« Arrêter » pendant qu'une ville payée attend sa reprise : ses résult
     const paid = maps.calls.length;
     const [t0, t1] = tasks();
     // Redémarrage en pleine ville : bail encore valide, l'utilisateur clique « Arrêter »
-    Object.assign(t0, { status: "RUNNING", attempts: 1, raw: checkpoints[1], lockedUntil: new Date(Date.now() + TASK_LEASE_MS) });
+    // Sauvegarde en pleine ville avec au moins une recherche finie (sauvegardes après chaque page payée)
+    const partial = checkpoints.find((c) => c.queries.length >= 3)!;
+    assert.ok(Object.keys(partial.pages ?? {}).length < Object.keys(checkpoints.at(-1)!.pages ?? {}).length);
+    Object.assign(t0, { status: "RUNNING", attempts: 1, raw: partial, lockedUntil: new Date(Date.now() + TASK_LEASE_MS) });
     assert.equal(await cancelDiscovery("ws"), true);
     assert.equal(job().status, "CANCELLING");
     assert.equal(t1.status, "CANCELLED", "la ville qui n'a rien payé est annulée");

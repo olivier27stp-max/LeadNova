@@ -144,6 +144,11 @@ export function createFakePrisma() {
       const clash = t(model).find((x) => x !== ignore && x.workspaceId === row.workspaceId && ACTIVE_JOB.includes(x.status as string));
       if (clash) throw uniqueError(["workspaceId"]);
     }
+    // Index unique partiel : une seule fiche par entreprise Google (identifiant Google) par espace de travail
+    if (model === "prospect" && row.googlePlaceId != null) {
+      const clash = t(model).find((x) => x !== ignore && x.workspaceId === row.workspaceId && x.googlePlaceId === row.googlePlaceId);
+      if (clash) throw uniqueError(["workspaceId", "googlePlaceId"]);
+    }
     // Index unique partiel : une seule ville en cours par travail de découverte
     if (model === "discoveryTask" && row.status === "RUNNING") {
       const clash = t(model).find((x) => x !== ignore && x.jobId === row.jobId && x.status === "RUNNING");
@@ -157,13 +162,13 @@ export function createFakePrisma() {
   const failOnce: Record<string, Error | undefined> = {};
   // Sans « async » ajouté : même enchaînement de micro-tâches que sans le garde (les tests de concurrence en dépendent)
   /** Tests de concurrence : `_after["enrichmentJobItem.count"] = (args) => …` s'exécute juste après cet appel */
-  const after: Record<string, ((args: unknown) => void) | undefined> = {};
+  const after: Record<string, ((args: unknown) => void | Promise<void>) | undefined> = {};
   const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
     const once = failOnce[key];
     if (once) { delete failOnce[key]; return Promise.reject(once); }
     if (failures[key]) return Promise.reject(failures[key]);
     const hook = after[key];
-    return hook ? fn(...a).then((r) => { hook(a[0]); return r; }) : fn(...a);
+    return hook ? fn(...a).then(async (r) => { await hook(a[0]); return r; }) : fn(...a);
   };
 
   function model(name: string) {
@@ -206,9 +211,20 @@ export function createFakePrisma() {
       findFirst: async (args: { where?: Row; orderBy?: Row } = {}) => (await findMany(args))[0] ?? null,
       findUnique: async (args: { where: Row }) => t(name).find((r) => match(name, r, args.where)) ?? null,
       create: async ({ data }: { data: Row }) => {
-        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...data };
+        // Écriture imbriquée (relation liste + createMany) : faite dans la même opération, comme Prisma (transaction)
+        const nested: [string, string, Row[]][] = [];
+        const own: Row = { ...data };
+        for (const [k, [rel, fk]] of Object.entries(LIST_RELATIONS[name] ?? {})) {
+          const cm = (own[k] as { createMany?: { data: Row[] } } | undefined)?.createMany;
+          if (cm) nested.push([rel, fk, cm.data]);
+          delete own[k];
+        }
+        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...own };
         checkUnique(name, row);
         t(name).push(row);
+        for (const [rel, fk, rows] of nested) {
+          for (const d of rows) t(rel).push({ id: `${rel}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[rel]?.(), ...d, [fk]: row.id });
+        }
         return row;
       },
       createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates?: boolean }) => {
@@ -266,6 +282,17 @@ export function createFakePrisma() {
     return api;
   }
 
+  // Verrous pg_advisory_xact_lock simulés : par clé, tenus jusqu'à la fin de la transaction
+  const locks = new Map<string, Promise<void>>();
+  const acquire = async (key: string) => {
+    const prev = locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((r) => (release = r));
+    const tail = prev.then(() => mine);
+    locks.set(key, tail);
+    await prev;
+    return () => { release(); if (locks.get(key) === tail) locks.delete(key); };
+  };
   const client = new Proxy({} as Record<string, unknown>, {
     get(_target, prop: string) {
       if (prop === "_tables") return tables;
@@ -274,10 +301,33 @@ export function createFakePrisma() {
       if (prop === "_after") return after;
       if (prop === "then") return undefined;
       if (prop === "$executeRaw") return async () => 0;
+      // Transaction : seul le verrou demandé dedans (pg_advisory_xact_lock) fait attendre les autres ; pas d'annulation
+      if (prop === "$transaction") {
+        return async (fn: (tx: unknown) => Promise<unknown>) => {
+          const held: (() => void)[] = [];
+          const tx = new Proxy({} as Record<string, unknown>, {
+            get(_t, p: string) {
+              if (p === "then") return undefined;
+              if (p === "$executeRaw") {
+                return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                  if (strings.join("?").includes("pg_advisory_xact_lock")) held.push(await acquire(String(values[0])));
+                  return 0;
+                };
+              }
+              return (client as Record<string, unknown>)[p];
+            },
+          });
+          try {
+            return await fn(tx);
+          } finally {
+            for (const r of held) r();
+          }
+        };
+      }
       return model(prop);
     },
   });
-  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined>; _after: Record<string, ((args: unknown) => void) | undefined> };
+  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined>; _after: Record<string, ((args: unknown) => void | Promise<void>) | undefined> };
 }
 
 /** Installe le faux client : le proxy de src/lib/db.ts lit globalThis.prisma au premier accès. */

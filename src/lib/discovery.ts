@@ -397,7 +397,16 @@ function withProvince(query: string, region: string): string {
   return `${query}, Québec`;
 }
 
-export interface SearchPage { limit?: number; skip?: number }
+export interface SearchPage {
+  limit?: number;
+  skip?: number;
+  /** Juste avant chaque envoi payé (repli Google Places, pages Places suivantes) : false = ne rien envoyer */
+  beforeSend?: () => Promise<boolean>;
+  /** Outscraper répond « en attente » : l'adresse du résultat (déjà payé), à garder pour le relire après une coupure */
+  onPending?: (location: string) => Promise<void> | void;
+  /** Reprise : relire gratuitement ce résultat « en attente » au lieu de renvoyer la recherche */
+  pendingLocation?: string;
+}
 
 async function searchPlaces(query: string, city: string, region = "CA", page: SearchPage = {}): Promise<SearchResult[]> {
   const outscrapeKey = process.env.OUTSCRAPER_API_KEY;
@@ -406,16 +415,20 @@ async function searchPlaces(query: string, city: string, region = "CA", page: Se
 
   // Outscraper d'abord. 0 résultat = 0 résultat. En cas d'erreur, Google Places seulement si sa clé existe ;
   // sinon on relance la vraie erreur d'Outscraper (clé ou crédits refusés → toute la découverte s'arrête).
+  // Résultat déjà payé, resté « en attente » : seulement relu chez Outscraper (jamais de repli payant)
+  if (page.pendingLocation && outscrapeKey) return searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
   if (outscrapeKey) {
     try {
       return await searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
     } catch (err) {
       if (!placesKey || (page.skip ?? 0) > 0) throw err;
+      // Le repli est une recherche payée de plus : refusé après « Arrêter » (ou si la ville n'est plus à ce serveur)
+      if (page.beforeSend && !(await page.beforeSend())) throw new CancelledError();
       console.error(`[discovery] Outscraper error, falling back to Google Places:`, err);
     }
   }
   if (placesKey) {
-    return searchViaGooglePlaces(query, city, placesKey, lang, region);
+    return searchViaGooglePlaces(query, city, placesKey, lang, region, page.beforeSend);
   }
   throw new DiscoveryQuotaError("Aucune clé de recherche configurée (OUTSCRAPER_API_KEY ou GOOGLE_PLACES_API_KEY).");
 }
@@ -494,23 +507,33 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
   // Page suivante (résultats 21 à 40…) : Outscraper saute les N premiers (multiple de 20)
   if (page.skip) params.set("skipPlaces", String(page.skip));
 
-  // Un délai dépassé n'annule PAS la recherche chez Outscraper (elle est facturée) : délai large, jamais de nouvel essai
-  const res = await fetch(`https://api.outscraper.cloud/google-maps-search?${params}`, {
-    method: "GET",
-    headers: { "X-API-KEY": apiKey },
-    signal: AbortSignal.timeout(OUTSCRAPER_TIMEOUT_MS),
-  });
+  let data;
+  if (page.pendingLocation) {
+    // Reprise : recherche déjà envoyée (et payée) avant la coupure, restée « en attente » → relue gratuitement
+    data = await pollOutscraper({ results_location: page.pendingLocation }, apiKey);
+  } else {
+    // Un délai dépassé n'annule PAS la recherche chez Outscraper (elle est facturée) : délai large, jamais de nouvel essai
+    const res = await fetch(`https://api.outscraper.cloud/google-maps-search?${params}`, {
+      method: "GET",
+      headers: { "X-API-KEY": apiKey },
+      signal: AbortSignal.timeout(OUTSCRAPER_TIMEOUT_MS),
+    });
 
-  if (!res.ok) {
-    const text = (await res.text()).slice(0, 200);
-    if (res.status === 401 || res.status === 403) throw new DiscoveryQuotaError(`Clé Outscraper refusée (${res.status}). Vérifie OUTSCRAPER_API_KEY sur Railway.`);
-    if (res.status === 402) throw new DiscoveryQuotaError("Crédits Outscraper épuisés (402). Ajoute des crédits sur outscraper.com puis relance la découverte.");
-    throw new Error(`Outscraper API error: ${res.status} - ${text}`);
+    if (!res.ok) {
+      const text = (await res.text()).slice(0, 200);
+      if (res.status === 401 || res.status === 403) throw new DiscoveryQuotaError(`Clé Outscraper refusée (${res.status}). Vérifie OUTSCRAPER_API_KEY sur Railway.`);
+      if (res.status === 402) throw new DiscoveryQuotaError("Crédits Outscraper épuisés (402). Ajoute des crédits sur outscraper.com puis relance la découverte.");
+      throw new Error(`Outscraper API error: ${res.status} - ${text}`);
+    }
+
+    data = res.status === 204 ? { status: "Failure" } : await res.json();
+    // Recherche longue : Outscraper répond « Pending » (202) avec l'adresse du résultat ; on la relit (gratuit) au lieu de
+    // repayer — l'adresse est d'abord sauvegardée, pour la relire aussi après un redémarrage
+    if (data?.status === "Pending" && (data.results_location || data.id)) {
+      await page.onPending?.(data.results_location || `https://api.outscraper.cloud/requests/${encodeURIComponent(data.id)}`);
+      data = await pollOutscraper(data, apiKey);
+    }
   }
-
-  let data = res.status === 204 ? { status: "Failure" } : await res.json();
-  // Recherche longue : Outscraper répond « Pending » (202) avec l'adresse du résultat ; on la relit (gratuit) au lieu de repayer
-  if (data?.status === "Pending" && (data.results_location || data.id)) data = await pollOutscraper(data, apiKey);
   data = outscraperPayload(data);
   // Outscraper returns { data: [[...results]] } for search-v3
   const results: OutscraperResult[] | null = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : null);
@@ -545,7 +568,7 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
 
 // ─── Google Places fallback ─────────────────
 
-async function searchViaGooglePlaces(query: string, city: string, apiKey: string, lang = "fr", region = "CA"): Promise<SearchResult[]> {
+async function searchViaGooglePlaces(query: string, city: string, apiKey: string, lang = "fr", region = "CA", beforeSend?: () => Promise<boolean>): Promise<SearchResult[]> {
   const requestBody: Record<string, unknown> = {
     textQuery: withProvince(query, region),
     languageCode: lang,
@@ -566,6 +589,8 @@ async function searchViaGooglePlaces(query: string, city: string, apiKey: string
   const places: PlacesResult[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < MAX_PLACES_PAGES; page++) {
+    // Page suivante = envoi payé de plus : refusé après « Arrêter » (les pages déjà reçues sont gardées)
+    if (page > 0 && beforeSend && !(await beforeSend())) break;
     const res = await fetch("https://places.googleapis.com/v1/places:searchText", {
       method: "POST",
       headers: {
@@ -716,8 +741,13 @@ export interface CityContext {
   plan: SearchPlan;
   industry?: string;
   isCancelled: () => boolean;
-  /** Relu en base juste avant chaque recherche payée : false = « Arrêter » (cliqué sur n'importe quel serveur) */
-  stillRunning?: () => Promise<boolean>;
+  /** Relu en base juste avant chaque recherche payée : false = ne rien envoyer (« Arrêter » sur n'importe quel serveur,
+   *  ville reprise par un autre serveur, crédits refusés ou cible atteinte entre-temps) */
+  canSend?: () => Promise<boolean>;
+  /** Juste avant d'enregistrer les prospects : la ville est toujours à ce serveur (sinon CancelledError) */
+  assertOwner?: () => Promise<void>;
+  /** Reprise : résultats déjà payés restés « en attente » à la coupure (clé de page → adresse du résultat) */
+  pendingLocations?: Map<string, string>;
   onPhase?: (phase: string) => Promise<void> | void;
   /** Mémoire des recherches ; absente = tout chercher (banc d'essai) */
   memory?: QueryMemory;
@@ -760,6 +790,8 @@ export interface CitySearch {
   pages?: Record<string, [number, number]>;
   /** false = sauvegarde en cours de route (la ville n'a pas fini ses recherches) */
   complete?: boolean;
+  /** Recherches payées encore « en attente » (clé de page → adresse du résultat) : relues après une coupure */
+  pending?: Record<string, string>;
 }
 
 const pageKey = (query: string, skip = 0) => `${queryKey(query)}#${skip}`;
@@ -945,7 +977,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
     }
     toRun.push(q);
   }
-  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: capped, pages: {}, complete: false };
+  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: capped, pages: {}, pending: {}, complete: false };
   if (toRun.length === 0) { out.complete = true; return out; }
 
   const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
@@ -971,21 +1003,53 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   // Cible de la découverte : assez d'entreprises nouvelles et pertinentes → plus de nouvelles recherches dans la ville
   let relevantTotal = 0;
   const enough = () => ctx.wantNew != null && relevantTotal >= Math.max(1, ctx.wantNew) * 2;
-  const checkpoint = async () => { if (ctx.onCheckpoint) await ctx.onCheckpoint({ ...out, complete: false }); };
+  // Sauvegarde des pages payées : l'instantané est pris tout de suite (les recherches voisines continuent d'écrire) ;
+  // une sauvegarde demandée pendant une autre est regroupée en UNE écriture de plus, jamais sautée
+  const snapshot = (): CitySearch => ({
+    ...out, results: out.results.slice(), pages: { ...out.pages }, queries: out.queries.slice(), pending: { ...out.pending }, complete: false,
+  });
+  let saving: Promise<void> | null = null;
+  let dirty = false;
+  const checkpoint = (): Promise<void> => {
+    if (!ctx.onCheckpoint) return Promise.resolve();
+    if (saving) { dirty = true; return saving; }
+    saving = (async () => {
+      try {
+        do { dirty = false; await ctx.onCheckpoint!(snapshot()); } while (dirty);
+      } finally {
+        saving = null;
+      }
+    })();
+    return saving;
+  };
 
   const fetchPage = async (q: PlannedQuery, page: SearchPage = {}): Promise<{ rs: SearchResult[]; cached: boolean } | null> => {
-    const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
+    const key = pageKey(q.query, page.skip ?? 0);
+    const hit = ctx.pageCache?.get(key);
     if (hit) return { rs: hit.map((r) => ({ ...r })), cached: true };
+    // Reprise : recherche payée restée « en attente » à la coupure → relue gratuitement (comptée une fois, jamais renvoyée)
+    const waiting = ctx.pendingLocations?.get(key);
+    if (waiting) {
+      ctx.pendingLocations!.delete(key);
+      out.pending![key] = waiting;
+      try {
+        return { rs: await searchPlaces(q.query, q.locality, ctx.settings.region, { ...page, pendingLocation: waiting }), cached: false };
+      } finally {
+        delete out.pending![key];
+      }
+    }
+    const beforeSend = async () => !stopAll && !ctx.isCancelled() && (!ctx.canSend || (await ctx.canSend())) && !stopAll;
+    const onPending = async (location: string) => { out.pending![key] = location; await checkpoint(); };
     for (let attempt = 1; attempt <= 2; attempt++) {
-      // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris), même cliqué sur un autre serveur
-      if (stopAll || ctx.isCancelled()) { stopAll = true; return null; }
-      if (ctx.stillRunning && !(await ctx.stillRunning())) { stopAll = true; return null; }
-      if (stopAll) return null; // refus de crédits d'une recherche voisine pendant la vérification
+      // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris), même cliqué sur un autre
+      // serveur, ni par un serveur qui n'a plus la ville
+      if (!(await beforeSend())) { stopAll = true; return null; }
       try {
         // Recherche déjà envoyée = déjà payée : sa réponse est attendue et gardée même si « Arrêter » arrive entre-temps
         // (seuls les envois suivants sont refusés)
-        return { rs: await searchPlaces(q.query, q.locality, ctx.settings.region, page), cached: false };
+        return { rs: await searchPlaces(q.query, q.locality, ctx.settings.region, { ...page, beforeSend, onPending }), cached: false };
       } catch (error) {
+        if (error instanceof CancelledError) { stopAll = true; return null; } // repli Google Places refusé
         if (error instanceof DiscoveryQuotaError) { out.quotaError = error.message; stopAll = true; return null; }
         const message = error instanceof Error ? error.message : String(error);
         // Nouvel essai seulement quand la recherche n'a sûrement pas été faite (limite 429, passerelle, réseau).
@@ -996,6 +1060,8 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         }
         if (/429/.test(message)) { out.quotaError = "Outscraper refuse les recherches (429 : limite atteinte). Réessaie plus tard."; stopAll = true; }
         throw error;
+      } finally {
+        delete out.pending![key];
       }
     }
     return null;
@@ -1042,13 +1108,14 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       if (!first) { cut = true; return [0, 0]; } // fetchPage ne renvoie null qu'après un arrêt ou un refus
       const page1 = tag(first.rs, q);
       let lastRel = absorb(page1, 0, first.cached);
+      if (!first.cached) await checkpoint(); // page payée sauvegardée tout de suite (un redémarrage ne la repaie pas)
       let last = page1;
       // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
       // (la cible n'arrête PAS une recherche commencée : la mémoire la croirait finie et ses pages suivantes seraient perdues)
       while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported &&
              last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
         // Reprise : recherche déjà finie avant la coupure → seulement ses pages déjà payées, aucune nouvelle
-        if (ctx.finishedQueries?.has(q.query) && !ctx.pageCache?.has(pageKey(q.query, stat.received))) break;
+        if (ctx.finishedQueries?.has(q.query) && !ctx.pageCache?.has(pageKey(q.query, stat.received)) && !ctx.pendingLocations?.has(pageKey(q.query, stat.received))) break;
         if (stopAll) { cut = true; break; } // elle voulait sa page suivante : pages manquantes
         const skip = stat.received;
         const next = await fetchPage(q, { limit: PAGE_SIZE, skip });
@@ -1068,6 +1135,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         }
         last = tag(next.rs, q);
         lastRel = absorb(last, skip, next.cached);
+        if (!next.cached) await checkpoint();
       }
     } catch (error) {
       if (stopAll) cut = true;
@@ -1207,8 +1275,14 @@ export async function createProspectFromResult(
     return { id: p.id, created: true };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      // Déjà là : même nom + ville, ou même identifiant Google (enregistrée entre-temps sous un autre nom :
+      // repêchage, autre ville du même travail, autre serveur). Archivée : null (jamais remise dans la liste)
       const existing = await prisma.prospect.findFirst({
-        where: { workspaceId: o.workspaceId, companyName: finalName, city: result.city, archivedAt: null },
+        where: {
+          workspaceId: o.workspaceId,
+          archivedAt: null,
+          OR: [{ companyName: finalName, city: result.city }, ...(result.placeId ? [{ googlePlaceId: result.placeId }] : [])],
+        },
         select: { id: true },
       });
       return existing ? { id: existing.id, created: false } : null;
@@ -1366,6 +1440,8 @@ export async function processCity(
 
   // Enregistrement (toute la ville, même après « Arrêter » : les résultats payés ne sont plus jamais jetés)
   await ctx.onPhase?.(opts.dryRun ? "Calcul du résultat…" : "Enregistrement des prospects…");
+  // Seulement par le serveur qui a encore la ville (un autre a pu la reprendre pendant la validation des noms)
+  if (!opts.dryRun) await ctx.assertOwner?.();
   for (const { r, local } of afterLocal) {
     if (!local.isValid && !local.needsReview) { reject(r, "nom_invalide", local.reason || "Nom refusé par la validation"); continue; }
     if (opts.dryRun) {

@@ -58,6 +58,11 @@ export function setEnrichmentProcessor(p: EnrichProcessor | null) {
 
 // ─── Mise en file ───
 
+/** Verrou par espace de travail (pg_advisory_xact_lock, libéré à la fin de la transaction). */
+const lockKey = (workspaceId: string) => "enrich:" + workspaceId;
+/** Transactions très courtes : la réserve de connexions est petite (5), partagée avec les boucles et les pages. */
+const TX_OPTS = { maxWait: 10_000, timeout: 20_000 };
+
 export class EnrichConflictError extends Error {}
 
 /**
@@ -77,88 +82,97 @@ export async function enqueueEnrichment(o: { workspaceId: string; prospectIds: s
   const ids = owned.map((p) => p.id);
   if (ids.length === 0) return { jobId: null, added: 0, total: 0, appended: false };
 
-  const active = await prisma.enrichmentJob.findFirst({
-    where: { workspaceId: o.workspaceId, status: "RUNNING" },
-    orderBy: { createdAt: "desc" },
-  });
-  if (active && active.kind !== kind) {
-    throw new EnrichConflictError(
-      active.kind === "deep"
-        ? "Un approfondissement est en cours : attends la fin ou arrête-le avant de lancer un enrichissement."
-        : "Un enrichissement est en cours : attends la fin ou arrête-le avant de lancer un approfondissement."
-    );
-  }
-
-  let jobId: string;
-  let added = 0;
-  if (active) {
-    jobId = active.id;
-    const existing = await prisma.enrichmentJobItem.findMany({
-      where: { jobId, prospectId: { in: ids } },
-      select: { prospectId: true, status: true },
+  // Toute la décision (ajouter au travail en cours ou en créer un) se fait sous un verrou par espace de travail,
+  // pris aussi par la fin d'un travail et par « Arrêter » : un double-clic, deux onglets ou deux serveurs passent
+  // l'un après l'autre (jamais deux travaux en cours ; un ajout ne tombe jamais dans un travail qui se termine)
+  const decided = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey(o.workspaceId)}))`;
+    const active = await tx.enrichmentJob.findFirst({
+      where: { workspaceId: o.workspaceId, status: "RUNNING" },
+      orderBy: { createdAt: "desc" },
     });
-    const have = new Map(existing.map((e) => [e.prospectId, e.status]));
-    const fresh = ids.filter((id) => !have.has(id));
-    if (fresh.length) {
-      await prisma.enrichmentJobItem.createMany({
-        data: fresh.map((prospectId) => ({ jobId, workspaceId: o.workspaceId, prospectId })),
-        skipDuplicates: true,
-      });
+    if (active && active.kind !== kind) {
+      throw new EnrichConflictError(
+        active.kind === "deep"
+          ? "Un approfondissement est en cours : attends la fin ou arrête-le avant de lancer un enrichissement."
+          : "Un enrichissement est en cours : attends la fin ou arrête-le avant de lancer un approfondissement."
+      );
     }
-    // Déjà traité dans ce travail : on le refait
-    const redo = ids.filter((id) => FINAL.includes(have.get(id) ?? ""));
-    if (redo.length) {
-      await prisma.enrichmentJobItem.updateMany({
-        where: { jobId, prospectId: { in: redo } },
-        data: { status: "PENDING", attempts: 0, error: null, availableAt: new Date(), lockedUntil: null, finishedAt: null },
+    if (active) {
+      const existing = await tx.enrichmentJobItem.findMany({
+        where: { jobId: active.id, prospectId: { in: ids } },
+        select: { prospectId: true },
       });
+      const have = new Set(existing.map((e) => e.prospectId));
+      const fresh = ids.filter((id) => !have.has(id));
+      let added = 0;
+      if (fresh.length) {
+        const c = await tx.enrichmentJobItem.createMany({
+          data: fresh.map((prospectId) => ({ jobId: active.id, workspaceId: o.workspaceId, prospectId })),
+          skipDuplicates: true,
+        });
+        added += c.count;
+      }
+      // Déjà traité dans ce travail : on le refait. Seulement s'il est terminé : un prospect en cours ou en attente
+      // n'est jamais remis à zéro (sinon il était enrichi deux fois en même temps)
+      const redo = ids.filter((id) => have.has(id));
+      if (redo.length) {
+        const r = await tx.enrichmentJobItem.updateMany({
+          where: { jobId: active.id, prospectId: { in: redo }, status: { in: FINAL } },
+          data: { status: "PENDING", attempts: 0, error: null, availableAt: new Date(), lockedUntil: null, finishedAt: null },
+        });
+        added += r.count;
+      }
+      const total = await tx.enrichmentJobItem.count({ where: { jobId: active.id } });
+      return { jobId: active.id, added, total, appended: true };
     }
-    added = fresh.length + redo.length;
-    if (added) {
-      // Terminé entre-temps par une autre boucle ou un autre serveur : rouvert, les prospects ajoutés ne restent pas en plan
-      await prisma.enrichmentJob.updateMany({ where: { id: jobId, status: "DONE" }, data: { status: "RUNNING", finishedAt: null } });
-      // Arrêté entre-temps : l'ajout est annulé lui aussi (jamais « en attente » dans un travail arrêté)
-      await prisma.enrichmentJobItem.updateMany({
-        where: { jobId, prospectId: { in: [...fresh, ...redo] }, status: "PENDING", job: { status: "CANCELLED" } },
-        data: { status: "CANCELLED", finishedAt: new Date() },
-      });
-    }
-  } else {
-    const job = await prisma.enrichmentJob.create({ data: { workspaceId: o.workspaceId, kind, status: "RUNNING" } });
-    jobId = job.id;
-    await prisma.enrichmentJobItem.createMany({
-      data: ids.map((prospectId) => ({ jobId, workspaceId: o.workspaceId, prospectId })),
+    const job = await tx.enrichmentJob.create({ data: { workspaceId: o.workspaceId, kind, status: "RUNNING" } });
+    const c = await tx.enrichmentJobItem.createMany({
+      data: ids.map((prospectId) => ({ jobId: job.id, workspaceId: o.workspaceId, prospectId })),
       skipDuplicates: true,
     });
-    added = ids.length;
-  }
+    return { jobId: job.id, added: c.count, total: c.count, appended: false };
+  }, TX_OPTS);
+  const { jobId, added, total, appended } = decided;
 
-  const total = await prisma.enrichmentJobItem.count({ where: { jobId } });
+  // Déjà tous dans le travail en cours (double-clic) : rien de nouveau, pas de deuxième « lancé » au journal
+  if (added === 0) {
+    if (o.start !== false) kickWorker();
+    return { jobId, added, total, appended };
+  }
   await logActivity({
     action: kind === "deep" ? "deep_enrich_started" : "enrichment_started",
     type: "info",
     title: kind === "deep" ? `Approfondissement lancé (${added} prospect${added > 1 ? "s" : ""})` : `Enrichissement lancé (${added} prospect${added > 1 ? "s" : ""})`,
-    details: active ? `Ajoutés à l'enrichissement en cours (${total} au total)` : undefined,
+    details: appended ? `Ajoutés à l'enrichissement en cours (${total} au total)` : undefined,
     workspaceId: o.workspaceId,
-    metadata: { jobId, added, total, appended: !!active },
+    metadata: { jobId, added, total, appended },
   });
 
   if (o.start !== false) kickWorker();
-  return { jobId, added, total, appended: !!active };
+  return { jobId, added, total, appended };
 }
 
 // ─── Arrêt ───
 
 export async function cancelEnrichment(workspaceId: string): Promise<boolean> {
-  const job = await prisma.enrichmentJob.findFirst({ where: { workspaceId, status: "RUNNING" }, orderBy: { createdAt: "desc" } });
-  if (!job) return false;
-  await prisma.enrichmentJob.update({ where: { id: job.id }, data: { status: "CANCELLING" } });
-  state().cancelled.add(job.id);
-  await prisma.enrichmentJobItem.updateMany({
-    where: { jobId: job.id, status: "PENDING" },
-    data: { status: "CANCELLED", finishedAt: new Date() },
-  });
-  await finalizeJob(job.id);
+  // Sous le même verrou que la mise en file et la fin du travail ; bascule conditionnelle : un travail qui vient de
+  // se terminer n'est jamais « arrêté » après coup (pas de 2e message au journal)
+  const jobId = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey(workspaceId)}))`;
+    const job = await tx.enrichmentJob.findFirst({ where: { workspaceId, status: "RUNNING" }, orderBy: { createdAt: "desc" } });
+    if (!job) return null;
+    const r = await tx.enrichmentJob.updateMany({ where: { id: job.id, status: "RUNNING" }, data: { status: "CANCELLING" } });
+    if (r.count === 0) return null;
+    await tx.enrichmentJobItem.updateMany({
+      where: { jobId: job.id, status: "PENDING" },
+      data: { status: "CANCELLED", finishedAt: new Date() },
+    });
+    return job.id;
+  }, TX_OPTS);
+  if (!jobId) return false;
+  state().cancelled.add(jobId);
+  await finalizeJob(jobId);
   return true;
 }
 
@@ -342,19 +356,28 @@ export async function finalizeJob(jobId: string): Promise<void> {
   const job = await prisma.enrichmentJob.findUnique({ where: { id: jobId } });
   if (!job || (job.status !== "RUNNING" && job.status !== "CANCELLING")) return;
 
-  // « Plus rien à faire » vérifié DANS l'écriture (une seule lecture cohérente) : avant, deux comptages séparés
-  // (en attente, puis en cours) manquaient un prospect remis dans la file entre les deux (nouvel essai, reprise)
-  // et le travail se terminait en le laissant « en attente » pour toujours
-  const cancelled = job.status === "CANCELLING";
-  const done = await prisma.enrichmentJob.updateMany({
-    where: { id: jobId, status: job.status, items: { none: { status: { in: cancelled ? ["RUNNING"] : ["PENDING", "RUNNING"] } } } },
-    data: { status: cancelled ? "CANCELLED" : "DONE", finishedAt: new Date(), current: null },
-  });
-  if (done.count === 0) return; // encore du travail, ou déjà terminé par une autre boucle
-  // Arrêt : un prospect remis dans la file juste avant (nouvel essai) est annulé, jamais « en attente » pour toujours
-  if (cancelled) {
-    await prisma.enrichmentJobItem.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", finishedAt: new Date() } });
-  }
+  // Plus rien à faire ? Vérifié sous le verrou de l'espace de travail : une sélection ajoutée au même moment
+  // (autre onglet, autre serveur) attend la fin de cette vérification, puis voit le travail terminé et en crée un
+  // nouveau ; jamais de prospect « en attente » dans un travail terminé
+  const from = job.status; // lu une seule fois : la décision se prend sur l'état vu ici
+  const cancelled = from === "CANCELLING";
+  const busy = { jobId, status: cancelled ? "RUNNING" : { in: ["PENDING", "RUNNING"] } };
+  if (await prisma.enrichmentJobItem.count({ where: busy })) return; // encore du travail (sans verrou : cas courant)
+  const won = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey(job.workspaceId)}))`;
+    if (await tx.enrichmentJobItem.count({ where: busy })) return false;
+    const done = await tx.enrichmentJob.updateMany({
+      where: { id: jobId, status: from },
+      data: { status: cancelled ? "CANCELLED" : "DONE", finishedAt: new Date(), current: null },
+    });
+    if (done.count === 0) return false; // déjà terminé par une autre boucle ou un autre serveur
+    // Arrêt : un prospect remis dans la file juste avant (nouvel essai, reprise) est annulé, jamais « en attente » pour toujours
+    if (cancelled) {
+      await tx.enrichmentJobItem.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", finishedAt: new Date() } });
+    }
+    return true;
+  }, TX_OPTS);
+  if (!won) return;
   state().cancelled.delete(jobId);
 
   const enriched = await prisma.enrichmentJobItem.count({ where: { jobId, status: "ENRICHED" } });
