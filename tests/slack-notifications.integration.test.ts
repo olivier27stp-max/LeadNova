@@ -86,7 +86,7 @@ test("réponse positive → prospect dans « Réponse positive » → 1 seul app
   assert.equal(slack.calls.length, 1);
   assert.equal(slack.calls[0].url, WEBHOOK_A);
   const body = slack.calls[0].body;
-  for (const s of ["🟢 Réponse positive", "Jean Tremblay", "Gestion JT", "jean@gestionjt.ca", "Gestionnaires Montréal", "olivier@envoi-lume.ca", "Oui appelez-moi demain", "Confiance : 92 %", "https://app.leadnova.test/prospects?open=p1"]) {
+  for (const s of ["🟢 Réponse positive", "Jean Tremblay", "Gestion JT", "jean@gestionjt.ca", "Gestionnaires Montréal", "olivier@envoi-lume.ca", "Oui appelez-moi demain", "Confiance : 92 %", "https://app.leadnova.test/funnel?open=p1", "Ouvrir dans le Pipeline"]) {
     assert.ok(body.includes(s), `manque : ${s}`);
   }
   assert.equal(body.includes("Bonjour"), false, "le texte cité ne doit pas partir");

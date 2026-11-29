@@ -306,6 +306,7 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
               messageId: r.mid,
               subject: r.subject,
               from: r.from,
+              receivedAt: r.date,
             });
             boxReplies++;
           } catch (err) {

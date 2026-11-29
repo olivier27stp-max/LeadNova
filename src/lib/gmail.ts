@@ -223,6 +223,7 @@ export async function pollGmailForUpdates(workspaceId: string): Promise<{ replie
       await recordReplyClassification(activity.id, activity.prospect.id, full.data.snippet || "", workspaceId, {
         messageId: msg.id,
         from: senderEmail,
+        receivedAt: full.data.internalDate ? new Date(Number(full.data.internalDate)) : null,
       });
 
       // Auto-add to funnel "New Replies" stage

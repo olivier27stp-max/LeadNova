@@ -101,12 +101,21 @@ export async function recordReplyClassification(
   prospectId: string,
   rawText: string,
   workspaceId?: string | null,
-  meta: { messageId?: string | null; subject?: string; from?: string } = {},
+  meta: { messageId?: string | null; subject?: string; from?: string; receivedAt?: Date | null } = {},
   ai?: AiClassifier
 ): Promise<ReplyClassification | null> {
+  let result: ReplyClassification;
+  let cleaned: string;
   try {
-    const { classification: result, cleaned } = await classifyReply(rawText, meta, ai);
-    const now = new Date();
+    ({ classification: result, cleaned } = await classifyReply(rawText, meta, ai));
+  } catch (err) {
+    console.error("[reply-classifier] classement échoué:", err);
+    return null;
+  }
+
+  const now = new Date();
+  let campaignId: string | null = null;
+  try {
     const activity = await prisma.emailActivity.update({
       where: { id: activityId },
       data: {
@@ -122,6 +131,7 @@ export async function recordReplyClassification(
       },
       select: { campaignId: true },
     });
+    campaignId = activity.campaignId;
     if (result.category === "bounce") {
       await prisma.prospect.updateMany({
         where: { id: prospectId, status: { notIn: ["QUALIFIED"] } },
@@ -133,19 +143,19 @@ export async function recordReplyClassification(
         data: { lastEngagedAt: now, lastReplySentiment: result.category },
       });
     }
-    // Réponse positive → entre dans le pipeline de vente (colonne « Réponse positive »)
-    if (result.category === "positive") {
-      const p = await prisma.prospect.findUnique({
-        where: { id: prospectId },
-        select: { companyName: true, salesStage: true, workspaceId: true },
-      });
-      const ws = p?.workspaceId ?? workspaceId;
-      if (p && ws) {
-        await advanceSalesStage({ workspaceId: ws, prospectId, companyName: p.companyName, from: p.salesStage, to: "POSITIVE_REPLY" });
-      }
-    }
-    // Désabonnement (« non merci ») ou rebond → contact exclu (liste noire), plus aucune relance
-    if ((result.category === "unsubscribe" || result.category === "bounce") && workspaceId) {
+  } catch (err) {
+    console.error(`[reply-classifier] enregistrement de la réponse ${activityId} échoué:`, err);
+  }
+
+  // Réponse positive → Pipeline (statut, étape, date, campagne), AVANT la notification Slack.
+  // Chaque action a son propre try/catch : un échec du Pipeline n'empêche pas Slack, et inversement.
+  if (result.category === "positive") {
+    await applyPositiveReply({ prospectId, workspaceId: workspaceId ?? null, campaignId, receivedAt: meta.receivedAt ?? now });
+  }
+
+  // Désabonnement (« non merci ») ou rebond → contact exclu (liste noire), plus aucune relance
+  if ((result.category === "unsubscribe" || result.category === "bounce") && workspaceId) {
+    try {
       const p = await prisma.prospect.findUnique({ where: { id: prospectId }, select: { email: true } });
       const reason = result.category === "unsubscribe" ? "unsubscribe_reply" : "hard_bounce";
       if (p?.email) {
@@ -158,22 +168,68 @@ export async function recordReplyClassification(
       if (result.category === "unsubscribe") {
         await prisma.prospect.update({ where: { id: prospectId }, data: { status: "NOT_INTERESTED" } });
       }
+    } catch (err) {
+      console.error(`[reply-classifier] liste noire du prospect ${prospectId} échouée:`, err);
     }
-    // Notification Slack : mise en file seulement (envoi par le cron, jamais pendant la sync)
-    if (workspaceId) {
+  }
+
+  // Notification Slack : mise en file seulement (envoi par le cron, jamais pendant la sync)
+  if (workspaceId) {
+    try {
       await enqueueReplyNotification({
         workspaceId,
         activityId,
         prospectId,
-        campaignId: activity.campaignId,
+        campaignId,
         messageId: meta.messageId,
         classification: result,
         cleanedText: cleaned,
       });
+    } catch (err) {
+      console.error(`[positive-reply] notification Slack non mise en file (prospect ${prospectId}):`, err instanceof Error ? err.message : err);
     }
-    return result;
+  }
+  return result;
+}
+
+/**
+ * Réponse positive reçue : le prospect arrive tout seul dans la colonne « Réponse positive » du Pipeline.
+ *  1. statut « Répondu » (REPLIED), sauf s'il est déjà payant (QUALIFIED) ;
+ *  2. étape « Réponse positive » : jamais de recul (setting call prévu ou plus loin, ou perdu → inchangé), jamais de doublon ;
+ *  3. date du courriel de la PREMIÈRE réponse positive + campagne d'origine (jamais écrasées).
+ * Ne lance jamais d'erreur ; chaque action est indépendante.
+ */
+export async function applyPositiveReply(o: { prospectId: string; workspaceId: string | null; campaignId: string | null; receivedAt: Date }): Promise<void> {
+  try {
+    await prisma.prospect.updateMany({
+      where: { id: o.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
+      data: { status: "REPLIED" },
+    });
   } catch (err) {
-    console.error("[reply-classifier] record failed:", err);
-    return null;
+    console.error(`[positive-reply] statut « Répondu » non posé (prospect ${o.prospectId}):`, err instanceof Error ? err.message : err);
+  }
+
+  try {
+    const p = await prisma.prospect.findUnique({
+      where: { id: o.prospectId },
+      select: { companyName: true, salesStage: true, workspaceId: true },
+    });
+    const ws = p?.workspaceId ?? o.workspaceId;
+    if (p && ws) {
+      const moved = await advanceSalesStage({ workspaceId: ws, prospectId: o.prospectId, companyName: p.companyName, from: p.salesStage, to: "POSITIVE_REPLY" });
+      if (!moved && p.salesStage) console.log(`[positive-reply] ${p.companyName} déjà dans le Pipeline (« ${p.salesStage} ») : inchangé, aucun doublon ni recul`);
+    }
+  } catch (err) {
+    console.error(`[positive-reply] étape « Réponse positive » non posée (prospect ${o.prospectId}):`, err instanceof Error ? err.message : err);
+  }
+
+  try {
+    // Seulement la première fois : les réponses positives suivantes ne déplacent pas la date
+    await prisma.prospect.updateMany({
+      where: { id: o.prospectId, positiveReplyAt: null },
+      data: { positiveReplyAt: o.receivedAt, positiveReplyCampaignId: o.campaignId },
+    });
+  } catch (err) {
+    console.error(`[positive-reply] date de la réponse positive non enregistrée (prospect ${o.prospectId}):`, err instanceof Error ? err.message : err);
   }
 }

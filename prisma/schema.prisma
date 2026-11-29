@@ -176,6 +176,8 @@ model Prospect {
   employeeCount             Int?
   currentTool               String?   // JOBBER, HOUSECALL, OTHER_CRM, GOOGLE_FORMS, EXCEL, PAPER, NONE, OTHER
   salesStage                String?   // DEMO_BOOKED | DEMO_DONE | TRIAL | WON | LOST
+  positiveReplyAt           DateTime? // date du courriel de la PREMIÈRE réponse positive (jamais écrasée) : délai réponse → premier appel
+  positiveReplyCampaignId   String?   // campagne d'origine de cette réponse positive
   lostReason                String?
   lastCallAt                DateTime?
   lastCallOutcome           String?

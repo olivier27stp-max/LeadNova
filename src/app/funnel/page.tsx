@@ -120,7 +120,8 @@ function DraggableCard({ card, onRemove }: { card: Card; onRemove: (c: Card) => 
   return (
     <div
       ref={setNodeRef}
-      className={cn("group relative touch-none select-none", isDragging && "opacity-30")}
+      id={`pipeline-card-${card.id}`}
+      className={cn("group relative touch-none select-none rounded-md transition-shadow", isDragging && "opacity-30")}
       {...listeners}
       {...attributes}
     >
@@ -287,6 +288,20 @@ export default function PipelinePage() {
     }
   }, []);
   useEffect(() => { load(period, campaignId); }, [load, period, campaignId]);
+
+  // Lien direct depuis Slack (/funnel?open=<prospect>) : défile jusqu'à la carte et la met en évidence
+  const openedRef = useRef(false);
+  useEffect(() => {
+    if (!data || openedRef.current) return;
+    const id = new URLSearchParams(window.location.search).get("open");
+    if (!id) return;
+    openedRef.current = true;
+    const el = document.getElementById(`pipeline-card-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+    el.classList.add("ring-2", "ring-primary", "ring-offset-2");
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-primary", "ring-offset-2"), 4000);
+  }, [data]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),

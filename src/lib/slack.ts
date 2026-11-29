@@ -48,6 +48,7 @@ export interface SlackMessageInput {
   prospectName?: string | null;
   companyName: string;
   email?: string | null;
+  phone?: string | null;
   campaignName?: string | null;
   mailbox?: string | null;
   /** Déjà nettoyé ; absent si « Inclure un extrait » est décoché */
@@ -55,6 +56,8 @@ export interface SlackMessageInput {
   category?: ReplyCategory | null;
   confidence?: number | null;
   link: string;
+  /** Lien direct vers la carte dans le Pipeline (réponses positives) ; sinon, la fiche du prospect */
+  linkLabel?: string;
 }
 
 const HEADERS: Record<SlackEvent, string> = {
@@ -83,6 +86,7 @@ export function buildSlackMessage(m: SlackMessageInput) {
         field("Prospect", m.prospectName),
         field("Compagnie", m.companyName),
         field("Courriel", m.email),
+        field("Téléphone", m.phone),
         field("Campagne", m.campaignName),
         field("Boîte d'envoi", m.mailbox),
       ],
@@ -100,7 +104,7 @@ export function buildSlackMessage(m: SlackMessageInput) {
   blocks.push({
     type: "actions",
     elements: [
-      { type: "button", text: { type: "plain_text", text: "Ouvrir dans LeadNova" }, url: m.link, style: "primary" },
+      { type: "button", text: { type: "plain_text", text: m.linkLabel ?? "Ouvrir dans LeadNova" }, url: m.link, style: "primary" },
     ],
   });
   return { text: `${title} — ${m.companyName}`, blocks };
