@@ -11,8 +11,8 @@ export { effectiveProspectLimit };
  * Returns null if no accounts available (the send is deferred — never the main SMTP).
  *
  * Préchauffage : il est fait par un service externe. Une boîte « WARMING » reste en préchauffage
- * jusqu'à ce qu'on la passe à la main en « ACTIVE » ; sa prospection est plafonnée par
- * warmupProspectLimit (0 = aucune campagne).
+ * jusqu'à ce qu'on la passe à la main en « ACTIVE ». Limite du jour = palier de la montée progressive
+ * (5 → 10 → 15 → 20, voir sending-ramp.ts), ou limite fixe si la montée automatique est désactivée.
  */
 
 
@@ -21,9 +21,12 @@ export { effectiveProspectLimit };
 const TODAY_FORMAT = () => quebecDateString();
 
 /** Get the next available account with remaining daily capacity (round-robin by lastUsedAt).
- *  ACTIVE et WARMING ; limite = effectiveProspectLimit (WARMING plafonnée, 0 = sautée). */
+ *  ACTIVE et WARMING ; limite = effectiveProspectLimit (palier ou limite fixe, 0 = sautée). */
 export async function getNextSendingAccount(workspaceId: string) {
   const today = TODAY_FORMAT();
+  // Paliers à jour avant de choisir (une fois par jour et par espace de travail)
+  const { ensureRampTicked } = await import("@/lib/sending-ramp-server");
+  await ensureRampTicked(workspaceId);
 
   // Get all sendable accounts (ACTIVE + WARMING) for this workspace
   const accounts = await prisma.emailAccount.findMany({
@@ -48,7 +51,7 @@ export async function getNextSendingAccount(workspaceId: string) {
       account.sentToday = 0;
     }
 
-    // Boîte à 0 (préchauffage sans campagne) : sautée
+    // Boîte à 0 (limite fixe à 0) : sautée
     if (account.sentToday < effectiveProspectLimit(account)) {
       return account;
     }
@@ -58,9 +61,12 @@ export async function getNextSendingAccount(workspaceId: string) {
   return null;
 }
 
-/** Record a send: increment counters, create log entry. Plus de passage automatique en « ACTIVE ». */
+/** Record a send: increment counters, create log entry. Plus de passage automatique en « ACTIVE ».
+ *  Premier envoi de campagne de la boîte : le palier 1 de la montée progressive commence. */
 export async function recordAccountSend(accountId: string, activityId?: string) {
   const today = TODAY_FORMAT();
+  const { startRampIfNeeded } = await import("@/lib/sending-ramp-server");
+  await startRampIfNeeded(accountId);
 
   await prisma.emailAccount.update({
     where: { id: accountId },
@@ -86,14 +92,14 @@ export async function getRemainingCapacity(workspaceId: string): Promise<number>
   const today = TODAY_FORMAT();
 
   const accounts = await prisma.emailAccount.findMany({
-    where: { workspaceId, status: "ACTIVE" },
-    select: { dailyLimit: true, sentToday: true, sentTodayDate: true },
+    where: { workspaceId, status: { in: ["ACTIVE", "WARMING"] } },
+    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, rampEnabled: true, rampLevel: true },
   });
 
   let total = 0;
   for (const a of accounts) {
     const sent = a.sentTodayDate === today ? a.sentToday : 0;
-    total += Math.max(0, a.dailyLimit - sent);
+    total += Math.max(0, effectiveProspectLimit(a) - sent);
   }
   return total;
 }
@@ -175,7 +181,7 @@ export async function hasSendingCapacity(workspaceId: string): Promise<boolean> 
   const today = TODAY_FORMAT();
   const accounts = await prisma.emailAccount.findMany({
     where: { workspaceId, status: { in: ["ACTIVE", "WARMING"] } },
-    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, warmupProspectLimit: true },
+    select: { status: true, dailyLimit: true, sentToday: true, sentTodayDate: true, rampEnabled: true, rampLevel: true },
   });
   for (const a of accounts) {
     const sent = a.sentTodayDate === today ? a.sentToday : 0;

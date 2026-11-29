@@ -9,6 +9,8 @@ import { test, run } from "./helpers/harness";
 import { installFakePrisma } from "./helpers/fake-prisma";
 import { pollImapForUpdates, type ImapFactory, type ImapLike, type FetchedEnvelope } from "../src/lib/imap-poller";
 import { processSlackQueue } from "../src/lib/slack-notifications";
+import { boxStats } from "../src/lib/sending-ramp-server";
+import { guardrailReason } from "../src/lib/sending-ramp";
 import { encrypt } from "../src/lib/crypto";
 
 process.env.ENCRYPTION_KEY = "b".repeat(64);
@@ -288,6 +290,29 @@ test("sans boîte d'envoi : l'ancienne boîte principale reste lue (aucune régr
   inboxes["admin@lumecrm.net"] = [];
   await quiet(() => pollImapForUpdates("ws", { imapFactory: factory }));
   assert.deepEqual(connections, ["admin@lumecrm.net"]);
+});
+
+test("plainte pour pourriel (ARF) → plainte enregistrée, liste noire, compte dans le garde-fou, pas comme un rebond", async () => {
+  seed();
+  inboxes["olivier@essayerlume.com"].push({
+    uid: 15, messageId: "<arf-1@fbl.example.net>", from: "fbl@fbl.example.net", subject: "Abuse report", date: ago(1),
+    contentType: "multipart/report; report-type=feedback-report",
+    body: "This is an email abuse report\n\nFeedback-Type: abuse\nUser-Agent: FBL/1.0\n\nFrom: olivier@essayerlume.com\nTo: jean@gestionjt.ca\nMessage-ID: <lume.1@essayerlume.com>",
+  });
+  const r = await quiet(() => pollImapForUpdates("ws", { imapFactory: factory }));
+  assert.equal(r.bounces, 1, "seul le vrai rebond compte comme rebond");
+  const c = db._tables.inboundMessage.find((m) => m.kind === "complaint")!;
+  assert.ok(c, "plainte enregistrée");
+  assert.equal(c.emailAccountId, "boxA");
+  const a1 = db._tables.emailActivity.find((a) => a.id === "a1")!;
+  assert.equal(a1.unsubscribed, true);
+  assert.equal(a1.unsubscribeSource, "complaint");
+  assert.equal(a1.bounce, false);
+  assert.ok(db._tables.blacklist.some((b) => b.email === "jean@gestionjt.ca" && b.reason === "spam_complaint"));
+  const stats = await boxStats("boxA");
+  assert.equal(stats.complaints, 1);
+  assert.equal(stats.linkUnsubscribes, 0, "une plainte n'est pas un désabonnement par lien");
+  assert.match(String(guardrailReason(stats)), /plainte/);
 });
 
 run("IMAP : détection par boîte d'envoi");

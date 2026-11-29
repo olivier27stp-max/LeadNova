@@ -19,6 +19,7 @@ interface Campaign {
   name: string;
   status: string;
   maxPerDay: number;
+  maxPerDayOverride?: number | null;
   delayMinSeconds: number;
   delayMaxSeconds: number;
   sentToday: number;
@@ -323,7 +324,7 @@ export default function CampaignsPage() {
                         {c.name}
                       </Link>
                       <p className="text-xs text-foreground-muted mt-0.5 flex items-center gap-3">
-                        <span>{t("campaigns", "maxPerDay")}: {c.maxPerDay}{t("campaigns", "perDay")} — {t("campaigns", "delay")}: {c.delayMinSeconds}-{c.delayMaxSeconds}s</span>
+                        <span>{t("campaigns", "maxPerDay")}: {c.maxPerDayOverride == null ? "auto" : `${c.maxPerDayOverride}${t("campaigns", "perDay")}`} — {t("campaigns", "delay")}: {c.delayMinSeconds}-{c.delayMaxSeconds}s</span>
                         <span className="inline-flex items-center gap-1 text-primary font-medium">
                           <Mail className="size-3" />
                           {stats?.byCampaign[c.id] || 0} {t("campaigns", "emailsSent")}

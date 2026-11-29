@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
           if (activity) {
             await prisma.emailActivity.update({
               where: { id: activity.id },
-              data: { bounce: true, unsubscribed: true },
+              data: { bounce: true, unsubscribed: true, unsubscribeSource: "complaint" },
             });
           }
           // Add to blacklist — use prospect's workspace

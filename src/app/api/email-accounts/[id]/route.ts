@@ -31,7 +31,8 @@ export async function PATCH(
     if (body.imapPort !== undefined) data.imapPort = body.imapPort ? parseInt(body.imapPort, 10) : 993;
     if (body.imapUser !== undefined) data.imapUser = body.imapUser || null;
     if (body.imapPass !== undefined && body.imapPass !== "") data.imapPass = encrypt(body.imapPass);
-    if (body.dailyLimit !== undefined) data.dailyLimit = Math.min(Math.max(parseInt(body.dailyLimit, 10), 1), 500);
+    if (body.dailyLimit !== undefined) data.dailyLimit = Math.min(Math.max(parseInt(body.dailyLimit, 10) || 0, 0), 500); // limite fixe (montée manuelle), 0 = aucune campagne
+    if (body.rampEnabled !== undefined) data.rampEnabled = body.rampEnabled === true;
     // Prospection pendant le préchauffage : 0 (aucune campagne) à 500 par jour
     if (body.warmupProspectLimit !== undefined) {
       const v = parseInt(body.warmupProspectLimit, 10);

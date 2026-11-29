@@ -9,6 +9,7 @@ import { decrypt, encrypt, hasEncryptionKey, isEncrypted } from "@/lib/crypto";
 import { replyExcerpt, type ReplyCategory, type ReplyClassification, isReplyCategory } from "@/lib/reply-text";
 import {
   buildSlackMessage,
+  buildGuardrailSlackMessage,
   buildSlackTestMessage,
   maskWebhookUrl,
   postToSlack,
@@ -238,11 +239,11 @@ interface QueuePayload {
 async function enqueue(row: {
   workspaceId: string;
   dedupeKey: string;
-  event: SlackEvent;
-  prospectId: string;
+  event: SlackEvent | "sending_guardrail";
+  prospectId: string | null;
   campaignId: string | null;
   activityId: string | null;
-  payload: QueuePayload;
+  payload: QueuePayload | GuardrailPayload;
 }): Promise<boolean> {
   try {
     await prisma.slackNotification.create({ data: { ...row, payload: row.payload as never } });
@@ -331,6 +332,31 @@ export async function enqueueManualPositiveNotification(o: { workspaceId: string
   }
 }
 
+interface GuardrailPayload { mailbox?: string; reason?: string; fromLimit?: number; toLimit?: number; demoted?: boolean }
+
+/**
+ * Alerte garde-fou d'envoi (boîte bloquée / redescendue) dans le webhook Slack de l'espace de travail.
+ * Une seule par boîte, par jour et par raison. Ne lance jamais d'erreur.
+ */
+export async function enqueueGuardrailAlert(o: { workspaceId: string; accountId: string; day: string } & Required<GuardrailPayload>): Promise<boolean> {
+  try {
+    const cfg = await getSlackConfig(o.workspaceId);
+    if (!cfg.enabled || !cfg.webhookUrl) return false;
+    return await enqueue({
+      workspaceId: o.workspaceId,
+      dedupeKey: `guardrail:${o.accountId}:${o.day}:${o.reason.split(" (")[0]}`,
+      event: "sending_guardrail",
+      prospectId: null,
+      campaignId: null,
+      activityId: null,
+      payload: { mailbox: o.mailbox, reason: o.reason, fromLimit: o.fromLimit, toLimit: o.toLimit, demoted: o.demoted },
+    });
+  } catch (err) {
+    console.error("[slack] alerte garde-fou non mise en file:", err instanceof Error ? redactWebhook(err.message) : err);
+    return false;
+  }
+}
+
 async function recordFailure(workspaceId: string, error: string) {
   const cfg = await getSlackConfig(workspaceId);
   const failures = cfg.consecutiveFailures + 1;
@@ -402,6 +428,14 @@ async function buildMessageFor(
   n: { workspaceId: string; event: string; prospectId: string | null; campaignId: string | null; activityId: string | null; payload: unknown },
   includeExcerpt: boolean
 ) {
+  if (n.event === "sending_guardrail") {
+    const g = (n.payload || {}) as GuardrailPayload;
+    if (!g.mailbox || !g.reason) return null;
+    return buildGuardrailSlackMessage({
+      mailbox: g.mailbox, reason: g.reason, fromLimit: g.fromLimit ?? 0, toLimit: g.toLimit ?? 0, demoted: !!g.demoted,
+      link: appLink("/settings?section=emailAccounts"),
+    });
+  }
   if (!n.prospectId) return null;
   // Isolation : le prospect doit appartenir à l'espace de travail de la notification
   const prospect = await prisma.prospect.findFirst({

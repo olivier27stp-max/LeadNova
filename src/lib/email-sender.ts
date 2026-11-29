@@ -1,7 +1,9 @@
 import nodemailer from "nodemailer";
 import { buildClickUrl } from "@/lib/tracking";
 import { prisma } from "./db";
-import { DAILY_EMAIL_LIMIT, EMAIL_DELAY_MIN_SECONDS, EMAIL_DELAY_MAX_SECONDS } from "./config";
+import { dailyEmailCeiling, EMAIL_DELAY_MIN_SECONDS, EMAIL_DELAY_MAX_SECONDS } from "./config";
+import { isHolidayPause } from "./sending-ramp";
+import { campaignDailyMax, getHolidayPause, workspaceSendingCapacity } from "./sending-ramp-server";
 import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo } from "./email-template";
 import { decrypt } from "./crypto";
 import { startOfQuebecDay } from "./quebec-time";
@@ -184,12 +186,13 @@ async function sendViaSmtp(
 
 // ─── Helpers ─────────────────────────────────────────────
 
-async function getTodaySentCount(): Promise<number> {
+async function getTodaySentCount(workspaceId?: string | null): Promise<number> {
   // Journée = heure du Québec (le serveur tourne en UTC).
   // Les échecs d'envoi ne laissent plus de ligne ; un vrai rebond a bien été envoyé et compte.
   return prisma.emailActivity.count({
     where: {
       sentAt: { gte: startOfQuebecDay() },
+      ...(workspaceId ? { prospect: { workspaceId } } : {}),
     },
   });
 }
@@ -263,6 +266,9 @@ function composeCampaignEmail(senderInfo: SenderInfo, body: string, trackingId: 
   return { html, text, unsubscribeUrl };
 }
 
+export const HOLIDAY_PAUSE_ACTIVE = "Pause des Fêtes (Paramètres → Automatisation) — envois de campagne reportés à la reprise";
+export const CAMPAIGN_DAILY_MAX_REACHED = "Maximum par jour de la campagne atteint — suite reportée au lendemain";
+
 export const NO_SENDER_AVAILABLE = "Aucune boîte d'envoi disponible aujourd'hui (limites atteintes ou aucune boîte active) — reporté au lendemain";
 
 /**
@@ -274,17 +280,26 @@ export async function canSendEmail(workspaceId?: string | null): Promise<{
   reason?: string;
   sentToday: number;
 }> {
-  const sentToday = await getTodaySentCount();
-
-  if (sentToday >= DAILY_EMAIL_LIMIT) {
-    return {
-      allowed: false,
-      reason: `Daily limit reached (${sentToday}/${DAILY_EMAIL_LIMIT})`,
-      sentToday,
-    };
+  const ceiling = dailyEmailCeiling();
+  if (!workspaceId) {
+    const sentToday = await getTodaySentCount();
+    if (ceiling !== null && sentToday >= ceiling) {
+      return { allowed: false, reason: `Limite globale atteinte (${sentToday}/${ceiling})`, sentToday };
+    }
+    return { allowed: true, sentToday };
   }
 
-  if (workspaceId && !(await hasSendingCapacity(workspaceId))) {
+  const sentToday = await getTodaySentCount(workspaceId);
+  if (isHolidayPause(await getHolidayPause(workspaceId))) {
+    return { allowed: false, reason: HOLIDAY_PAUSE_ACTIVE, sentToday };
+  }
+  // Limite globale = somme des paliers des boîtes (plafond DAILY_EMAIL_LIMIT seulement s'il dépasse 100)
+  const capacity = await workspaceSendingCapacity(workspaceId);
+  const limit = ceiling !== null ? Math.min(capacity, ceiling) : capacity;
+  if (sentToday >= limit) {
+    return { allowed: false, reason: NO_SENDER_AVAILABLE, sentToday }; // somme des paliers atteinte
+  }
+  if (!(await hasSendingCapacity(workspaceId))) {
     return { allowed: false, reason: NO_SENDER_AVAILABLE, sentToday };
   }
 
@@ -325,6 +340,11 @@ export async function sendEmail(
   });
   if (previousBounce) {
     return { success: false, error: "Email bloqué — bounce précédent détecté" };
+  }
+
+  // Pause des Fêtes : la campagne attend la reprise (reporté, jamais perdu)
+  if (prospect.workspaceId && isHolidayPause(await getHolidayPause(prospect.workspaceId))) {
+    return { success: false, error: HOLIDAY_PAUSE_ACTIVE, deferred: true };
   }
 
   // ── Multi-sender rotation ──
@@ -369,6 +389,15 @@ export async function sendEmail(
       select: { campaignId: true },
     });
     if (campaignContact) resolvedCampaignId = campaignContact.campaignId;
+  }
+
+  // Maximum par jour de la campagne (somme des paliers, ou valeur manuelle plus basse) : suite demain
+  if (resolvedCampaignId && prospect.workspaceId) {
+    const { max } = await campaignDailyMax(resolvedCampaignId, prospect.workspaceId);
+    const sentForCampaign = await prisma.emailActivity.count({
+      where: { campaignId: resolvedCampaignId, sentAt: { gte: startOfQuebecDay() } },
+    });
+    if (sentForCampaign >= max) return { success: false, error: CAMPAIGN_DAILY_MAX_REACHED, deferred: true };
   }
 
   const fuIndex = options?.followUpIndex ?? 0;

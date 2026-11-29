@@ -4,6 +4,7 @@ import { processAutoFollowUps } from "./process-scheduled-emails";
 import { pollAllInboxes } from "./imap-poller";
 import { processSlackQueue } from "./slack-notifications";
 import { QUEBEC_TZ } from "./quebec-time";
+import { advanceRamps } from "./sending-ramp-server";
 
 // Toutes les tâches suivent l'heure du Québec (le serveur Railway tourne en UTC)
 const CRON_OPTIONS = { timezone: QUEBEC_TZ };
@@ -65,6 +66,17 @@ export function startScheduler() {
       console.error("[scheduler] Erreur notifications Slack:", err instanceof Error ? err.message : err);
     }
   }, CRON_OPTIONS);
+
+  // Montée progressive : paliers des boîtes (une fois par jour du Québec ; la tâche horaire rattrape un redémarrage)
+  const runRamps = async () => {
+    try {
+      await advanceRamps();
+    } catch (err) {
+      console.error("[scheduler] Erreur paliers d'envoi:", err instanceof Error ? err.message : err);
+    }
+  };
+  cron.schedule("3 * * * *", runRamps, CRON_OPTIONS);
+  void runRamps();
 
   console.log("[scheduler] Démarré — emails (1min) + relances (2h) + IMAP (5min) + Slack (1min)");
 }

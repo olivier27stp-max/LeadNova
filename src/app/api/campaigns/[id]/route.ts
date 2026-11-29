@@ -3,6 +3,7 @@ import { prisma } from "@/lib/db";
 import { postalAddressIssue } from "@/lib/compliance-server";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { logActivity } from "@/lib/activity";
+import { campaignDailyMax } from "@/lib/sending-ramp-server";
 
 export async function GET(
   request: NextRequest,
@@ -45,7 +46,9 @@ export async function GET(
       );
     }
 
-    return NextResponse.json(campaign);
+    // Max par jour effectif : somme des paliers des boîtes (auto) ou valeur manuelle plus basse
+    const dailyMax = await campaignDailyMax(campaign.id, ctx.workspaceId);
+    return NextResponse.json({ ...campaign, dailyMax });
   } catch (error) {
     console.error("Campaign fetch error:", error);
     return NextResponse.json(
@@ -95,6 +98,12 @@ export async function PATCH(
         ...(body.followUpBody !== undefined && { followUpBody: body.followUpBody }),
         ...(body.followUps !== undefined && { followUps: body.followUps }),
         ...(body.maxPerDay !== undefined && { maxPerDay: body.maxPerDay }),
+        // Max par jour : null = automatique (somme des paliers des boîtes), sinon valeur manuelle ≥ 0
+        ...(body.maxPerDayOverride !== undefined && {
+          maxPerDayOverride: body.maxPerDayOverride === null || body.maxPerDayOverride === ""
+            ? null
+            : Math.max(0, Math.min(10000, Math.round(Number(body.maxPerDayOverride) || 0))),
+        }),
         ...(body.delayMinSeconds !== undefined && { delayMinSeconds: body.delayMinSeconds }),
         ...(body.delayMaxSeconds !== undefined && { delayMaxSeconds: body.delayMaxSeconds }),
         ...(body.requireApproval !== undefined && { requireApproval: body.requireApproval }),

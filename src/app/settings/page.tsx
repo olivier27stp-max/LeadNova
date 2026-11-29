@@ -6,6 +6,7 @@ import { useLanguage, useTranslation } from "@/components/LanguageProvider";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
 import { effectiveProspectLimit } from "@/lib/prospect-limit";
+import { DEFAULT_HOLIDAY_PAUSE, RAMP_MAX_LEVEL, formatDayMonth, nextTierDate, tierLimit, type HolidayPause } from "@/lib/sending-ramp";
 import { quebecDateString, quebecWarmupDay } from "@/lib/quebec-time";
 import AiAssistButton from "@/components/AiAssistButton";
 import ProspectTagsSettings from "@/components/ProspectTagsSettings";
@@ -130,6 +131,7 @@ interface Settings {
     stopOnExcluded: boolean;
     skipWeekends: boolean;
     trackOpens: boolean;
+    holidayPause?: HolidayPause;
   };
   appearance: {
     language: string;
@@ -460,7 +462,8 @@ export default function SettingsPage() {
     imapHost: string | null; imapPort: number | null; imapUser: string | null;
     dailyLimit: number; sentToday: number; sentTodayDate: string | null;
     totalSent: number; status: string; warmupStartedAt: string | null;
-    warmupDayNumber: number; warmupProspectLimit: number; bounceCount: number; lastError: string | null;
+    warmupDayNumber: number; warmupProspectLimit: number; bounceCount: number;
+    rampEnabled?: boolean; rampLevel?: number; rampDaysAtLevel?: number; rampStartedAt?: string | null; rampBlockedReason?: string | null; lastError: string | null;
     lastUsedAt: string | null; sortOrder: number; createdAt: string;
   }
   const [emailAccounts, setEmailAccounts] = useState<EmailAccountRow[]>([]);
@@ -1855,14 +1858,25 @@ export default function SettingsPage() {
           fetchEmailAccounts();
         }
 
-        async function handleUpdateWarmupProspectLimit(id: string, value: number) {
-          const v = Math.min(Math.max(Number.isFinite(value) ? Math.round(value) : 0, 0), 500);
-          setEmailAccounts(prev => prev.map(a => a.id === id ? { ...a, warmupProspectLimit: v } : a));
+        async function handleToggleRamp(id: string, enabled: boolean) {
+          setEmailAccounts(prev => prev.map(a => a.id === id ? { ...a, rampEnabled: enabled } : a));
           await fetch(`/api/email-accounts/${id}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ warmupProspectLimit: v }),
+            body: JSON.stringify({ rampEnabled: enabled }),
           });
+          fetchEmailAccounts();
+        }
+
+        // « Palier actuel : 5 / jour, prochain palier le 07/12 »
+        function rampLabel(a: EmailAccountRow, today: string): string {
+          const tier = tierLimit(a.rampLevel);
+          const head = locale === "en" ? `Current tier: ${tier} / day` : `Palier actuel : ${tier} / jour`;
+          if (a.status === "PAUSED") return `${head} ${locale === "en" ? "(paused, resumes at this tier)" : "(en pause, reprend à ce palier)"}`;
+          if (!a.rampStartedAt) return `${head} ${locale === "en" ? "(starts at the first campaign send)" : "(commence au premier envoi de campagne)"}`;
+          if ((a.rampLevel ?? 1) >= RAMP_MAX_LEVEL) return `${head} ${locale === "en" ? "(cap reached)" : "(plafond atteint)"}`;
+          const next = nextTierDate(a, today, settings?.automation?.holidayPause);
+          return next ? `${head}, ${locale === "en" ? "next tier on" : "prochain palier le"} ${formatDayMonth(next)}` : head;
         }
 
         async function handleUpdateLimit(id: string, limit: number) {
@@ -2380,50 +2394,39 @@ export default function SettingsPage() {
                             </div>
                           </div>
 
-                          {/* Limit slider */}
-                          <div className="mt-2 flex items-center gap-2">
-                            <span className="text-[10px] text-foreground-muted w-24 shrink-0">
-                              {locale === "en" ? "Daily limit" : "Limite/jour"}
-                            </span>
-                            <input
-                              type="range"
-                              min="5"
-                              max="500"
-                              step="5"
-                              value={account.dailyLimit}
-                              onChange={(e) => {
-                                const val = parseInt(e.target.value);
-                                setEmailAccounts(prev => prev.map(a => a.id === account.id ? { ...a, dailyLimit: val } : a));
-                              }}
-                              onMouseUp={(e) => handleUpdateLimit(account.id, parseInt((e.target as HTMLInputElement).value))}
-                              onTouchEnd={(e) => handleUpdateLimit(account.id, parseInt((e.target as HTMLInputElement).value))}
-                              className="flex-1 h-1 accent-primary cursor-pointer"
-                            />
-                            <span className="text-[10px] font-mono text-foreground w-8 text-right">{account.dailyLimit}</span>
-                          </div>
-
-                          {/* Prospection pendant le préchauffage (préchauffage externe) */}
-                          <div className="mt-2 flex items-center gap-2">
-                            <label htmlFor={`wpl-${account.id}`} className="text-[10px] text-foreground-muted shrink-0">
-                              {locale === "en" ? "Prospecting during warm-up:" : "Prospection pendant le préchauffage :"}
+                          {/* Montée progressive : un seul chiffre décide (palier automatique ou limite fixe) */}
+                          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <label className="flex items-center gap-1.5 text-[10px] text-foreground-muted cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={account.rampEnabled !== false}
+                                onChange={(e) => handleToggleRamp(account.id, e.target.checked)}
+                                className="accent-primary"
+                              />
+                              {locale === "en" ? "Automatic ramp-up" : "Montée automatique"}
                             </label>
-                            <input
-                              id={`wpl-${account.id}`}
-                              type="number"
-                              min={0}
-                              max={500}
-                              value={account.warmupProspectLimit ?? 5}
-                              onChange={(e) => setEmailAccounts(prev => prev.map(a => a.id === account.id ? { ...a, warmupProspectLimit: parseInt(e.target.value, 10) || 0 } : a))}
-                              onBlur={(e) => handleUpdateWarmupProspectLimit(account.id, parseInt(e.target.value, 10))}
-                              className="w-14 h-6 rounded border border-border bg-input px-1.5 text-[11px] font-mono text-foreground"
-                            />
-                            <span className="text-[10px] text-foreground-muted">
-                              {locale === "en" ? "/ day (0 = none)" : "/ jour (0 = aucune)"}
-                            </span>
-                            {account.status === "WARMING" && (
-                              <span className="text-[10px] text-foreground-muted ml-auto">
-                                {locale === "en" ? "Effective limit:" : "Limite effective :"} <span className="font-mono text-foreground">{limit}</span>
+                            {account.rampEnabled !== false ? (
+                              <span className="text-[11px] text-foreground">{rampLabel(account, today)}</span>
+                            ) : (
+                              <span className="flex items-center gap-1.5">
+                                <label htmlFor={`fixed-${account.id}`} className="text-[10px] text-foreground-muted">
+                                  {locale === "en" ? "Fixed limit:" : "Limite fixe :"}
+                                </label>
+                                <input
+                                  id={`fixed-${account.id}`}
+                                  type="number"
+                                  min={0}
+                                  max={500}
+                                  value={account.dailyLimit}
+                                  onChange={(e) => setEmailAccounts(prev => prev.map(a => a.id === account.id ? { ...a, dailyLimit: parseInt(e.target.value, 10) || 0 } : a))}
+                                  onBlur={(e) => handleUpdateLimit(account.id, Math.min(Math.max(parseInt(e.target.value, 10) || 0, 0), 500))}
+                                  className="w-14 h-6 rounded border border-border bg-input px-1.5 text-[11px] font-mono text-foreground"
+                                />
+                                <span className="text-[10px] text-foreground-muted">{locale === "en" ? "/ day (0 = none)" : "/ jour (0 = aucune campagne)"}</span>
                               </span>
+                            )}
+                            {account.rampBlockedReason && account.rampEnabled !== false && (
+                              <span className="text-[10px] text-danger">{locale === "en" ? "Blocked:" : "Bloqué :"} {account.rampBlockedReason}</span>
                             )}
                           </div>
                         </div>
@@ -3694,6 +3697,46 @@ export default function SettingsPage() {
                   label={t("settings", "errorAlerts")}
                 />
               </div>
+              {/* Pause des Fêtes : aucun envoi de campagne, les paliers ne progressent pas */}
+              {(() => {
+                const hp = { ...DEFAULT_HOLIDAY_PAUSE, ...(settings.automation.holidayPause || {}) };
+                const setHp = (patch: Partial<HolidayPause>) => updateField("automation", "holidayPause", { ...hp, ...patch });
+                return (
+                  <div className="border-t border-border pt-4 mt-2 space-y-2">
+                    <Toggle
+                      checked={hp.enabled !== false}
+                      onChange={(v) => setHp({ enabled: v })}
+                      label={locale === "en" ? "Holiday pause for campaign sends" : "Pause des Fêtes des envois de campagne"}
+                    />
+                    <div className="flex items-center gap-2 text-xs text-foreground-muted">
+                      <span>{locale === "en" ? "From" : "Du"}</span>
+                      <input
+                        type="text"
+                        value={hp.from}
+                        onChange={(e) => setHp({ from: e.target.value })}
+                        placeholder="22/12"
+                        disabled={hp.enabled === false}
+                        className="w-16 h-7 rounded border border-border bg-input px-2 font-mono text-foreground"
+                      />
+                      <span>{locale === "en" ? "to" : "au"}</span>
+                      <input
+                        type="text"
+                        value={hp.to}
+                        onChange={(e) => setHp({ to: e.target.value })}
+                        placeholder="04/01"
+                        disabled={hp.enabled === false}
+                        className="w-16 h-7 rounded border border-border bg-input px-2 font-mono text-foreground"
+                      />
+                      <span>{locale === "en" ? "inclusive (DD/MM, Québec date)" : "inclusivement (JJ/MM, date du Québec)"}</span>
+                    </div>
+                    <p className="text-[11px] text-foreground-muted">
+                      {locale === "en"
+                        ? "No campaign email is sent during this period, and sending tiers don't progress; they resume afterwards."
+                        : "Aucun courriel de campagne ne part pendant cette période et les paliers d'envoi ne progressent pas ; ils reprennent ensuite."}
+                    </p>
+                  </div>
+                );
+              })()}
               <div className="border-t border-border pt-4 mt-2">
                 <p className="text-sm font-medium text-foreground-secondary mb-3">
                   {t("settings", "followUpSettings")}

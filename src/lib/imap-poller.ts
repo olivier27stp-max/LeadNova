@@ -6,6 +6,7 @@ import { decrypt, isEncrypted } from "./crypto";
 import {
   headerValue,
   isBounceMessage,
+  isComplaintReport,
   matchBounce,
   matchReply,
   normalizeMessageId,
@@ -246,7 +247,7 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
       await client.connect();
       const lock = await client.getMailboxLock("INBOX");
       const replies: Array<{ uid: number; mid: string; send: SendRef; matchedBy: string; subject: string; from: string; date: Date }> = [];
-      const bounces: Array<{ uid: number; mid: string; date: Date }> = [];
+      const bounces: Array<{ uid: number; mid: string; date: Date; complaint?: boolean }> = [];
       try {
         // ── Passe 1 : enveloppes seulement ──
         for await (const msg of client.fetch({ since: inboxSince }, { envelope: true, uid: true, headers: ["references", "content-type"] })) {
@@ -261,6 +262,11 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
           const subject = env.subject || "";
           const rawHeaders = msg.headers ? msg.headers.toString() : "";
 
+          // Plainte pour pourriel (ARF) : traitée avec les rebonds, mais comptée à part (garde-fou des paliers)
+          if (isComplaintReport(headerValue(rawHeaders, "Content-Type"))) {
+            bounces.push({ uid: msg.uid, mid, date, complaint: true });
+            continue;
+          }
           if (isBounceMessage(from, subject, headerValue(rawHeaders, "Content-Type"))) {
             bounces.push({ uid: msg.uid, mid, date });
             continue;
@@ -315,6 +321,30 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
             const raw = fetched ? (fetched as { source?: Buffer }).source?.toString() ?? "" : "";
             const info = parseBounce(raw);
             const send = matchBounce(info, sends, box.accountIds, raw.toLowerCase());
+            if (b.complaint) {
+              const isNewComplaint = await recordInbound({
+                workspaceId,
+                messageId: b.mid,
+                emailAccountId: send?.emailAccountId ?? box.accountIds?.[0] ?? null,
+                kind: "complaint",
+                activityId: send?.id ?? null,
+                matchedBy: send ? (info.originalMessageId ? "message-id" : "sender") : null,
+                receivedAt: b.date,
+              });
+              seen.add(b.mid);
+              if (!isNewComplaint || !send) continue;
+              // Plus jamais de courriel à ce destinataire (et plus de relances)
+              await prisma.emailActivity.update({ where: { id: send.id }, data: { unsubscribed: true, unsubscribeSource: "complaint" } });
+              const cEmail = send.prospectEmail?.toLowerCase();
+              if (cEmail) {
+                await prisma.blacklist.upsert({
+                  where: { workspaceId_email: { workspaceId, email: cEmail } },
+                  update: { reason: "spam_complaint" },
+                  create: { email: cEmail, reason: "spam_complaint", workspaceId },
+                });
+              }
+              continue;
+            }
             const isNew = await recordInbound({
               workspaceId,
               messageId: b.mid,
