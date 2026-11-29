@@ -11,10 +11,10 @@ import { installFakePrisma, uniqueError } from "./helpers/fake-prisma";
 import { installFakeMaps, roofingWorld } from "./helpers/fake-maps";
 import {
   enqueueDiscovery, enqueueBenchmark, runDiscoveryWorker, cancelDiscovery, getDiscoveryProgress,
-  DiscoveryConflictError, TASK_LEASE_MS,
+  DiscoveryConflictError, TASK_LEASE_MS, finalizeJob,
 } from "../src/lib/discovery-queue";
 import {
-  searchCity, processCity, createProspectFromResult, findExistingProspect, ECONOMIC_PLAN,
+  searchCity, processCity, createProspectFromResult, findExistingProspect, likeLiteral, ECONOMIC_PLAN,
   type CitySearch, type CityContext, type SearchResult,
 } from "../src/lib/discovery";
 
@@ -239,6 +239,57 @@ test("repêchage : un rejet devient un prospect", async () => {
   const p = prospects().find((x) => x.id === saved?.id);
   assert.equal(p?.searchCity, "Drummondville");
   assert.equal(p?.googlePlaceId, "place_x");
+});
+
+test("finalisation reprise après une panne de base : rattachement et journal une seule fois, chiffres gardés", async () => {
+  reset();
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, campaignId: "c1", start: false });
+    // Tout est fait (campagne, journal) ; la dernière écriture de la finalisation tombe sur une panne passagère
+    let broke = false;
+    db._after["discoveryJob.findUnique"] = (a) => {
+      const sel = (a as { select?: Record<string, unknown> })?.select;
+      if (!broke && job().status === "FINALIZING" && sel && Object.keys(sel).join() === "cancelRequested") {
+        broke = true;
+        db._failOnce["discoveryJob.updateMany"] = new Error("Can't reach database server");
+      }
+    };
+    try {
+      await runDiscoveryWorker();
+    } finally {
+      delete db._after["discoveryJob.findUnique"];
+      delete db._failOnce["discoveryJob.updateMany"];
+    }
+    assert.ok(broke, "la panne a eu lieu");
+    assert.equal(job().status, "FINALIZING", "reprise plus tard");
+    const attached = inCampaign("c1").length;
+    assert.ok(attached > 0);
+    // Reprise (planificateur, autre serveur) une fois le bail passé
+    await finalizeJob(job().id as string, new Date(Date.now() + 5 * 60_000));
+    assert.equal(job().status, "DONE");
+    const logs = (action: string) => (db._tables.activityLog ?? []).filter((l) => l.action === action).length;
+    assert.equal(logs("campaign_contacts_added"), 1, "« ajoutés à la campagne » une seule fois");
+    assert.equal(logs("discovery_completed"), 1, "« Découverte terminée » une seule fois");
+    assert.equal((job().result as { addedToCampaign: number }).addedToCampaign, attached, "le chiffre réel est gardé (pas 0)");
+    assert.equal(inCampaign("c1").length, attached);
+  } finally {
+    maps.restore();
+  }
+});
+
+test("même entreprise Google enregistrée entre-temps sous un autre nom : retrouvée, jamais en double ni prise pour une archivée", async () => {
+  reset();
+  const data: SearchResult = { companyName: "Rénovations Gagné inc.", city: "Drummondville", searchCity: "Drummondville", industry: "Couvreur", source: "outscraper", placeId: "place_g" };
+  // Un repêchage (ou une autre ville) l'a déjà créée avec le nom brut de Google
+  const first = await createProspectFromResult(data, { workspaceId: "ws" });
+  // La ville en cours l'enregistre sous le nom nettoyé par l'IA
+  const second = await createProspectFromResult(data, { workspaceId: "ws", name: "Rénovations Gagné" });
+  assert.deepEqual(second, { id: first!.id, created: false });
+  assert.equal(prospects().filter((x) => x.googlePlaceId === "place_g").length, 1);
+  // Archivée : jamais remise dans la liste
+  prospects().find((x) => x.id === first!.id)!.archivedAt = new Date();
+  assert.equal(await createProspectFromResult(data, { workspaceId: "ws", name: "Gagné Rénovations" }), null);
 });
 
 test("banc d'essai : avant et après sur les mêmes réponses de Google, rien d'enregistré dans la liste", async () => {
@@ -545,7 +596,10 @@ test("« Arrêter » pendant qu'une ville payée attend sa reprise : ses résult
     const paid = maps.calls.length;
     const [t0, t1] = tasks();
     // Redémarrage en pleine ville : bail encore valide, l'utilisateur clique « Arrêter »
-    Object.assign(t0, { status: "RUNNING", attempts: 1, raw: checkpoints[1], lockedUntil: new Date(Date.now() + TASK_LEASE_MS) });
+    // Sauvegarde en pleine ville avec au moins une recherche finie (sauvegardes après chaque page payée)
+    const partial = checkpoints.find((c) => c.queries.length >= 3)!;
+    assert.ok(Object.keys(partial.pages ?? {}).length < Object.keys(checkpoints.at(-1)!.pages ?? {}).length);
+    Object.assign(t0, { status: "RUNNING", attempts: 1, raw: partial, lockedUntil: new Date(Date.now() + TASK_LEASE_MS) });
     assert.equal(await cancelDiscovery("ws"), true);
     assert.equal(job().status, "CANCELLING");
     assert.equal(t1.status, "CANCELLED", "la ville qui n'a rien payé est annulée");
@@ -736,6 +790,133 @@ test("« Arrêter » pendant la pause avant un nouvel essai (503) : la recherche
     assert.equal(maps.calls.length, 1, "aucun envoi après « Arrêter »");
     assert.equal(out.complete, false);
     assert.equal(out.records, 0);
+  } finally {
+    maps.restore();
+  }
+});
+
+test("« Arrêter » pendant qu'une recherche payée attend sa réponse : la réponse est gardée, rien n'est envoyé ensuite", async () => {
+  reset();
+  process.env.OUTSCRAPER_POLL_MS = "100";
+  let stopped = false;
+  let stoppedAt = 0;
+  let sentAtStop = -1;
+  let sent = false;
+  const maps = installFakeMaps(world, {
+    respond: (q, skip) => {
+      if (sent || skip > 0) return null;
+      sent = true;
+      return Response.json({ id: "req-9", status: "Pending", results_location: "https://api.outscraper.cloud/requests/req-9" }, { status: 202 });
+    },
+    poll: (id) => {
+      if (!stopped) { stopped = true; stoppedAt = Date.now(); sentAtStop = maps.calls.length; }
+      // La réponse arrive bien après « Arrêter » (plus d'une vérification de l'arrêt entre-temps)
+      return Date.now() - stoppedAt < 1200
+        ? Response.json({ id, status: "Pending" })
+        : Response.json({ id, status: "Success", data: [[{ name: "Toitures Pendant", city: "Drummondville", phone: "819-499-0009", type: "Entrepreneur en toiture", place_id: "place_pendant", reviews: 40 }]] });
+    },
+  });
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    const out = await searchCity(cityCtx({ isCancelled: () => stopped }));
+    assert.equal(maps.calls.length, sentAtStop, "aucun envoi après « Arrêter »");
+    assert.ok(out.results.some((r) => r.companyName === "Toitures Pendant"), "la réponse payée arrivée après l'arrêt est gardée");
+    assert.ok(out.records >= 1);
+    assert.equal(out.complete, false);
+  } finally {
+    delete process.env.OUTSCRAPER_POLL_MS;
+    maps.restore();
+  }
+});
+
+test("« Arrêter » cliqué sur un AUTRE serveur (seulement en base) : aucune recherche payée envoyée ensuite, la ville est enregistrée", async () => {
+  reset();
+  process.env.OUTSCRAPER_POLL_MS = "100";
+  let sentAtStop = -1;
+  let first: string | null = null;
+  let sent = false;
+  const maps = installFakeMaps(world, {
+    respond: (q, skip) => {
+      if (skip > 0) return null;
+      if (first === null) { first = q; return null; } // 1re vague : la recherche la plus forte, seule
+      if (sent || q === first) return null;
+      sent = true;
+      return Response.json({ id: "req-10", status: "Pending", results_location: "https://api.outscraper.cloud/requests/req-10" }, { status: 202 });
+    },
+    poll: (id) => {
+      if (sentAtStop < 0) {
+        // L'autre serveur a reçu « Arrêter » : seul l'état en base change (rien dans la mémoire de celui-ci)
+        job().status = "CANCELLING";
+        sentAtStop = maps.calls.length;
+      }
+      return maps.polls.length < 3
+        ? Response.json({ id, status: "Pending" })
+        : Response.json({ id, status: "Success", data: [[{ name: "Toitures Autre Serveur", city: "Drummondville", phone: "819-499-0010", type: "Entrepreneur en toiture", place_id: "place_autre", reviews: 40 }]] });
+    },
+  });
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    await runDiscoveryWorker();
+    assert.equal(maps.calls.length, sentAtStop, "aucun envoi après « Arrêter » sur l'autre serveur");
+    assert.equal(tasks()[0].status, "CANCELLED");
+    assert.ok(prospects().some((p) => p.companyName === "Toitures Autre Serveur"), "la ville déjà payée est enregistrée");
+    assert.equal(job().status, "CANCELLED");
+  } finally {
+    delete process.env.OUTSCRAPER_POLL_MS;
+    maps.restore();
+  }
+});
+
+test("filtre par ville : % et _ comparés tels quels (likeLiteral)", async () => {
+  reset();
+  db._tables.prospect = [
+    { id: "a", workspaceId: "ws", companyName: "A", city: "Saint_X", archivedAt: null },
+    { id: "b", workspaceId: "ws", companyName: "B", city: "SaintAX", archivedAt: null },
+    { id: "c", workspaceId: "ws", companyName: "C", city: "100% Ville", archivedAt: null },
+    { id: "d", workspaceId: "ws", companyName: "D", city: "100 Villes", archivedAt: null },
+  ];
+  const { prisma } = await import("../src/lib/db");
+  const ids = async (city: string) => (await prisma.prospect.findMany({ where: { city: { equals: likeLiteral(city), mode: "insensitive" } }, select: { id: true } })).map((p) => p.id);
+  assert.deepEqual(await ids("saint_x"), ["a"]);
+  assert.deepEqual(await ids("100% ville"), ["c"]);
+});
+
+test("deux serveurs en même temps : jamais deux villes du même travail en cours, rien n'est payé deux fois", async () => {
+  reset({ cities: ["Drummondville", "Victoriaville"] });
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "all", target: 500, start: false });
+    // Deux serveurs lancent leur travailleur à la même minute
+    await Promise.all([runDiscoveryWorker(), runDiscoveryWorker()]);
+    assert.deepEqual(tasks().map((t) => t.status), ["DONE", "DONE"]);
+    assert.equal(job().status, "DONE");
+    const keys = maps.calls.map((c) => `${c.query}|${c.skip}`);
+    assert.equal(new Set(keys).size, keys.length, "aucune recherche envoyée deux fois");
+  } finally {
+    maps.restore();
+  }
+});
+
+test("autre serveur qui prend une ville pile entre la vérification et la prise : jamais deux villes du même travail en cours", async () => {
+  reset({ cities: ["Drummondville", "Victoriaville"] });
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "all", target: 500, start: false });
+    const [t0, t1] = tasks();
+    let raced = false;
+    db._after["discoveryTask.count"] = (a) => {
+      const w = (a as { where?: { status?: string } })?.where;
+      // Ce serveur vient de lire « aucune ville en cours » ; l'autre serveur prend la 1re ville à cet instant
+      if (!raced && w?.status === "RUNNING") { raced = true; Object.assign(t0, { status: "RUNNING", attempts: 1, lockedUntil: new Date(Date.now() + TASK_LEASE_MS) }); }
+    };
+    try {
+      await runDiscoveryWorker();
+    } finally {
+      delete db._after["discoveryTask.count"];
+    }
+    assert.ok(raced);
+    assert.equal(t1.status, "PENDING", "la 2e ville attend : une seule ville en cours par travail");
+    assert.equal(maps.calls.length, 0, "rien n'est cherché en double");
   } finally {
     maps.restore();
   }

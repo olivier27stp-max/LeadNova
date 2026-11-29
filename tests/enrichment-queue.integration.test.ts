@@ -167,4 +167,121 @@ test("approfondissement : le type est transmis au travail", async () => {
   assert.ok((db._tables.activityLog ?? []).some((l) => l.action === "deep_enrichment_completed"));
 });
 
+test("fin du travail : un prospect remis dans la file au mauvais moment (nouvel essai) ne la laisse jamais se terminer", async () => {
+  reset(1);
+  setEnrichmentProcessor(async () => "ENRICHED");
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  const it = items()[0];
+  it.status = "RUNNING";
+  // Entre deux lectures de la fin du travail, le prospect en cours repasse « en attente » (erreur passagère, nouvel essai)
+  let flipped = false;
+  db._after["enrichmentJobItem.count"] = (a) => {
+    if (!flipped) { flipped = true; it.status = "PENDING"; void a; }
+  };
+  try {
+    const { finalizeJob } = await import("../src/lib/enrichment-queue");
+    await finalizeJob(job().id as string);
+    assert.equal(job().status, "RUNNING", "encore un prospect à faire : le travail continue");
+    it.status = "PENDING"; // le nouvel essai a eu lieu (avec ou sans lecture intermédiaire)
+    await runWorker();
+    assert.equal(it.status, "ENRICHED");
+    assert.equal(job().status, "DONE");
+  } finally {
+    delete db._after["enrichmentJobItem.count"];
+  }
+});
+
+test("nouvelle sélection au moment où l'enrichissement se termine (autre serveur) : elle attend la fin, rien ne reste en attente", async () => {
+  reset(4);
+  const done: string[] = [];
+  setEnrichmentProcessor(async (_k, id) => { done.push(id); return "ENRICHED"; });
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1", "p2"], start: false });
+  for (const it of items()) it.status = "ENRICHED"; // tout est fait, la fin du travail n'a pas encore eu lieu
+  const { finalizeJob } = await import("../src/lib/enrichment-queue");
+  // La nouvelle sélection a lu le travail « en cours » ; la fin du travail démarre à ce moment-là (autre serveur)
+  let ending: Promise<void> | null = null;
+  db._after["enrichmentJob.findFirst"] = async () => {
+    if (ending) return;
+    ending = finalizeJob(job().id as string);
+    await sleep(20);
+  };
+  try {
+    const r = await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p3", "p4"], start: false });
+    await ending;
+    assert.equal(r.added, 2);
+  } finally {
+    delete db._after["enrichmentJob.findFirst"];
+  }
+  // Jamais un travail terminé avec des prospects en attente
+  for (const j of db._tables.enrichmentJob) {
+    const left = items().filter((i) => i.jobId === j.id && i.status === "PENDING").length;
+    assert.ok(!(left && j.status !== "RUNNING"), `travail ${j.status} avec ${left} prospect(s) en attente`);
+  }
+  await runWorker();
+  assert.deepEqual(done.sort(), ["p3", "p4"]);
+  assert.equal(byStatus("PENDING"), 0);
+});
+
+test("double-clic sur « Enrichir » : un seul travail, chaque prospect une seule fois, un seul « lancé » au journal", async () => {
+  reset(3);
+  let calls = 0;
+  setEnrichmentProcessor(async () => { calls++; return "ENRICHED"; });
+  db._tables.activityLog = [];
+  const ids = ["p1", "p2", "p3"];
+  // Les deux requêtes lisent « aucun travail en cours » avant que l'une ou l'autre en crée un
+  const a = enqueueEnrichment({ workspaceId: "ws", prospectIds: ids, start: false });
+  const b = enqueueEnrichment({ workspaceId: "ws", prospectIds: ids, start: false });
+  const [ra, rb] = [await a, await b];
+  assert.equal(db._tables.enrichmentJob.length, 1, "un seul travail");
+  assert.equal(items().length, 3);
+  assert.equal(ra.added + rb.added, 3, "la 2e requête n'ajoute rien");
+  await runWorker();
+  assert.equal(calls, 3);
+  const started = (db._tables.activityLog ?? []).filter((l) => l.action === "enrichment_started").length;
+  assert.equal(started, 1);
+});
+
+test("refaire un prospect déjà en cours de traitement : jamais remis à zéro (pas enrichi deux fois en même temps)", async () => {
+  reset(1);
+  setEnrichmentProcessor(async () => "ENRICHED");
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  const it = items()[0];
+  it.status = "RUNNING"; it.attempts = 1; it.lockedUntil = new Date(Date.now() + LEASE_MS);
+  const r = await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  assert.equal(r.added, 0);
+  assert.equal(it.status, "RUNNING");
+  assert.equal(it.attempts, 1);
+  // Terminé : on peut le refaire
+  it.status = "ENRICHED";
+  const r2 = await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  assert.equal(r2.added, 1);
+  assert.equal(it.status, "PENDING");
+});
+
+test("« Arrêter » au moment où le travail se termine : jamais « arrêté » après « terminé »", async () => {
+  reset(1);
+  setEnrichmentProcessor(async () => "ENRICHED");
+  db._tables.activityLog = [];
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  const { finalizeJob } = await import("../src/lib/enrichment-queue");
+  items()[0].status = "ENRICHED";
+  // « Arrêter » a lu le travail « en cours » ; il se termine juste après (autre boucle)
+  let ending: Promise<void> | null = null;
+  db._after["enrichmentJob.findFirst"] = async () => {
+    if (ending) return;
+    ending = finalizeJob(job().id as string);
+    await sleep(20);
+  };
+  let stopped: boolean;
+  try {
+    stopped = await cancelEnrichment("ws");
+    await ending;
+  } finally {
+    delete db._after["enrichmentJob.findFirst"];
+  }
+  assert.equal(job().status, stopped ? "CANCELLED" : "DONE");
+  const logs = (db._tables.activityLog ?? []).filter((l) => l.action === "enrichment_completed");
+  assert.equal(logs.length, 1, "un seul message de fin");
+});
+
 run("File d'enrichissement persistante");

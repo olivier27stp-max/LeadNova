@@ -171,6 +171,12 @@ export async function PATCH(request: NextRequest) {
     const body = await request.json();
     // Slack : seulement via /api/settings/slack (admins, URL validée et chiffrée)
     delete body.slack;
+    // Compteur mensuel des découvertes : tenu par le serveur seulement. La page renvoie l'objet lu à son
+    // ouverture (changement de forfait) : sans ça, les découvertes faites entre-temps étaient effacées du compteur
+    if (body.subscription && typeof body.subscription === "object") {
+      delete body.subscription.discoveriesUsedThisMonth;
+      delete body.subscription.currentPeriodStart;
+    }
 
     // Get existing settings for this workspace
     const existing = await prisma.appSettings.findUnique({

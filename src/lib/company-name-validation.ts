@@ -329,12 +329,14 @@ Return a JSON array of objects, one per input, with this exact structure:
 JSON only, no other text:`;
 
   try {
+    // Délai réellement appliqué à l'appel (avant : un minuteur jamais relié à la requête, et l'attente par défaut
+    // du SDK, 10 min avec nouveaux essais, bloquait la ville pendant que son bail courait)
     const message = await client.messages.create({
       model: AI_MODEL,
       max_tokens: 2048,
       system: AI_SYSTEM_PROMPT,
       messages: [{ role: "user", content: userPrompt }],
-    });
+    }, { timeout: AI_TIMEOUT_MS, maxRetries: 1 });
 
     const text = message.content
       .filter((b) => b.type === "text")
@@ -436,11 +438,7 @@ export async function validateCompanyNames(
       }));
 
       try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
-
         const aiResults = await callAIValidation(aiInputs);
-        clearTimeout(timeout);
 
         // Merge AI results back
         for (const aiResult of aiResults) {

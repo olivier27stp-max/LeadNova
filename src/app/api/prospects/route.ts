@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { splitCommaList, websiteKey } from "@/lib/discovery";
+import { splitCommaList, websiteKey, likeLiteral } from "@/lib/discovery";
 import { prisma } from "@/lib/db";
 import { calculateLeadScore } from "@/lib/lead-scoring";
 import { DAILY_DISCOVERY_LIMIT } from "@/lib/config";
@@ -98,7 +98,8 @@ export async function GET(request: NextRequest) {
     // Conditions combinées en AND (pour ne pas écraser les OR de la recherche)
     const extraConditions: Record<string, unknown>[] = [];
     // Ville ciblée OU municipalité : un prospect de Saint-Nicéphore apparaît sous Drummondville
-    if (city) extraConditions.push({ OR: [{ city: { equals: city, mode: "insensitive" } }, { searchCity: { equals: city, mode: "insensitive" } }] });
+    // ILIKE : « % » ou « _ » dans le nom de ville comparés tels quels (sinon « Saint_X » attrape d'autres villes)
+    if (city) extraConditions.push({ OR: [{ city: { equals: likeLiteral(city), mode: "insensitive" } }, { searchCity: { equals: likeLiteral(city), mode: "insensitive" } }] });
     if (reviews === "small") extraConditions.push({ OR: [{ reviewCount: null }, { reviewCount: { lt: 20 } }] });
     if (reach === "email_real") extraConditions.push({ email: { not: null } }, { NOT: { email: "" } }, { emailGuessed: false });
     else if (reach === "email_guessed") extraConditions.push({ email: { not: null } }, { emailGuessed: true });

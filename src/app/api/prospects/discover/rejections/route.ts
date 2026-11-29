@@ -87,7 +87,13 @@ export async function POST(request: NextRequest) {
     if (!saved) {
       return NextResponse.json({ error: "Cette entreprise est déjà dans ta liste, archivée." }, { status: 409 });
     }
-    await prisma.discoveryRejection.update({ where: { id: rejection.id }, data: { rescuedAt: new Date(), prospectId: saved.id } });
+    // Pris d'un seul coup (écriture conditionnelle) : deux onglets ou deux personnes qui repêchent au même moment
+    // ne notent jamais deux « Repêché » ; l'autre requête a seulement retrouvé la même fiche (jamais de doublon)
+    const claim = await prisma.discoveryRejection.updateMany({
+      where: { id: rejection.id, workspaceId: ctx.workspaceId, rescuedAt: null },
+      data: { rescuedAt: new Date(), prospectId: saved.id },
+    });
+    if (claim.count === 0) return NextResponse.json({ error: "Déjà repêché", prospectId: saved.id }, { status: 409 });
     let addedToCampaign = false;
     if (job) {
       await prisma.discoveryJobProspect.createMany({
