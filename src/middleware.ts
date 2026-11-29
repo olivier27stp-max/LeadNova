@@ -20,6 +20,9 @@ const PUBLIC_PATHS = [
   "/api/track",
   "/api/webhooks",
   "/api/cron",
+  // Webhooks Twilio (signature X-Twilio-Signature vérifiée dans la route). PAS /api/twilio/token.
+  "/api/twilio/voice",
+  "/api/twilio/incoming",
   "/invite",
 ];
 
@@ -40,6 +43,8 @@ const PAYWALL_FREE_PATHS = [
   "/api/track",
   "/api/webhooks",
   "/api/cron",
+  "/api/twilio/voice",
+  "/api/twilio/incoming",
 ];
 
 // Paths where a visitor who has NOT paid must be redirected to /payment
