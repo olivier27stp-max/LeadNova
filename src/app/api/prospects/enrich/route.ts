@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { enrichProspect, enrichBatch, enrichByIds } from "@/lib/enrichment";
-import { getEnrichProgress, requestCancelEnrich, isEnrichRunning, setEnrichProgress, updateEnrichProgress } from "@/lib/enrich-progress";
+import { selectBatchIds } from "@/lib/enrichment";
+import { cancelEnrichment, enqueueEnrichment, EnrichConflictError, getEnrichmentProgress } from "@/lib/enrichment-queue";
 import { getWorkspaceContext } from "@/lib/workspace";
-import { prisma } from "@/lib/db";
+
+// Enrichissement : file persistante en base (src/lib/enrichment-queue.ts).
+// Survit aux changements de page, aux rechargements, aux redémarrages et aux déploiements.
 
 async function getWsId(): Promise<string | null> {
   const ctx = await getWorkspaceContext();
@@ -22,134 +24,52 @@ function missingKeysWarning(): string | undefined {
   return `Clés API manquantes : ${missing.join(", ")}. L'enrichissement se limitera au site web des prospects ; ceux sans site ne pourront pas être complétés.`;
 }
 
+// GET — avancement (lu en base)
 export async function GET() {
   const wsId = await getWsId();
   if (!wsId) return unauthorized();
-  const progress = getEnrichProgress(wsId);
-  return NextResponse.json(progress || { status: "idle" });
+  return NextResponse.json(await getEnrichmentProgress(wsId));
 }
 
+// DELETE — arrêter
 export async function DELETE() {
   const wsId = await getWsId();
   if (!wsId) return unauthorized();
-  requestCancelEnrich(wsId);
-  return NextResponse.json({ cancelled: true });
+  const cancelled = await cancelEnrichment(wsId);
+  return NextResponse.json({ cancelled });
 }
 
+// POST — { prospectIds: string[] } | { batch: true, limit } | { prospectId }
 export async function POST(request: NextRequest) {
   const wsId = await getWsId();
   if (!wsId) return unauthorized();
   const warning = missingKeysWarning();
-  const body = await request.json();
-  const { prospectId, prospectIds, batch, limit } = body;
+  const body = await request.json().catch(() => ({}));
+  const { prospectId, prospectIds, batch, limit } = body as { prospectId?: string; prospectIds?: string[]; batch?: boolean; limit?: number };
 
   try {
-    // Bulk enrich: fire-and-forget on the server (survives page navigation)
-    if (prospectIds && Array.isArray(prospectIds) && prospectIds.length > 0) {
-      if (isEnrichRunning(wsId)) {
-        return NextResponse.json(
-          { error: "Un enrichissement est déjà en cours" },
-          { status: 409 }
-        );
-      }
+    let ids: string[];
+    if (Array.isArray(prospectIds) && prospectIds.length > 0) ids = prospectIds;
+    else if (batch) ids = await selectBatchIds(Math.min(Math.max(Number(limit) || 10, 1), 5000), wsId);
+    else if (typeof prospectId === "string" && prospectId) ids = [prospectId];
+    else return NextResponse.json({ error: "prospectId, prospectIds ou batch requis" }, { status: 400 });
 
-      // Start enrichment in background — don't await
-      enrichByIds(prospectIds, wsId).catch((err) => {
-        console.error("[enrichByIds] Background error:", err);
-      });
-
-      return NextResponse.json({
-        message: "Enrichissement démarré",
-        total: prospectIds.length,
-        status: "started",
-        ...(warning ? { warning } : {}),
-      });
+    if (ids.length === 0) {
+      return NextResponse.json({ message: "Aucun prospect à enrichir", status: "empty", total: 0 });
     }
-
-    if (batch) {
-      if (isEnrichRunning(wsId)) {
-        return NextResponse.json(
-          { error: "Un enrichissement est déjà en cours" },
-          { status: 409 }
-        );
-      }
-
-      enrichBatch(limit || 10, wsId).catch((err) => {
-        console.error("[enrichBatch] Background error:", err);
-      });
-
-      return NextResponse.json({
-        message: "Enrichissement démarré",
-        status: "started",
-        ...(warning ? { warning } : {}),
-      });
-    }
-
-    if (!prospectId) {
-      return NextResponse.json(
-        { error: "prospectId requis" },
-        { status: 400 }
-      );
-    }
-
-    if (isEnrichRunning(wsId)) {
-      return NextResponse.json(
-        { error: "Un enrichissement est déjà en cours" },
-        { status: 409 }
-      );
-    }
-
-    const owned = await prisma.prospect.findFirst({
-      where: { id: prospectId, workspaceId: wsId },
-      select: { id: true },
-    });
-    if (!owned) {
-      return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
-    }
-
-    // Fire-and-forget single prospect enrichment (non-blocking)
-    setEnrichProgress({
-      status: "running",
-      target: 1,
-      enriched: 0,
-      failed: 0,
-      noData: 0,
-      currentProspect: "...",
-      startedAt: Date.now(),
-    }, wsId);
-
-    enrichProspect(prospectId)
-      .then((result) => {
-        const foundSomething = !result.noData && !!(result.email || result.phone || result.city || result.linkedinUrl || result.contactPageUrl);
-        updateEnrichProgress({
-          status: "done",
-          enriched: foundSomething ? 1 : 0,
-          noData: result.noData ? 1 : 0,
-          failed: (!foundSomething && !result.noData) ? 1 : 0,
-          currentProspect: "",
-        }, wsId);
-      })
-      .catch((err) => {
-        console.error("[enrichProspect] Background error:", err);
-        updateEnrichProgress({
-          status: "error",
-          failed: 1,
-          currentProspect: "",
-        }, wsId);
-      });
-
+    const r = await enqueueEnrichment({ workspaceId: wsId, prospectIds: ids, kind: "enrich" });
+    if (!r.jobId) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
     return NextResponse.json({
-      message: "Enrichissement démarré",
+      message: r.appended ? `${r.added} prospect(s) ajouté(s) à l'enrichissement en cours` : "Enrichissement démarré",
       status: "started",
+      added: r.added,
+      total: r.total,
+      appended: r.appended,
       ...(warning ? { warning } : {}),
     });
   } catch (error) {
-    return NextResponse.json(
-      {
-        error:
-          error instanceof Error ? error.message : "Échec de l'enrichissement",
-      },
-      { status: 500 }
-    );
+    if (error instanceof EnrichConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
+    console.error("[enrich] mise en file échouée:", error);
+    return NextResponse.json({ error: error instanceof Error ? error.message : "Échec de l'enrichissement" }, { status: 500 });
   }
 }

@@ -5,6 +5,7 @@ import { pollAllInboxes } from "./imap-poller";
 import { processSlackQueue } from "./slack-notifications";
 import { QUEBEC_TZ } from "./quebec-time";
 import { advanceRamps } from "./sending-ramp-server";
+import { kickWorker } from "./enrichment-queue";
 
 // Toutes les tâches suivent l'heure du Québec (le serveur Railway tourne en UTC)
 const CRON_OPTIONS = { timezone: QUEBEC_TZ };
@@ -14,6 +15,10 @@ const globalForCron = globalThis as unknown as { _cronStarted?: boolean };
 export function startScheduler() {
   if (globalForCron._cronStarted) return;
   globalForCron._cronStarted = true;
+
+  // Enrichissement (file persistante en base) — reprise au démarrage (après un déploiement), puis chaque minute
+  setTimeout(() => kickWorker(), 20_000);
+  cron.schedule("* * * * *", () => kickWorker(), CRON_OPTIONS);
 
   // Scheduled emails — every minute
   cron.schedule("* * * * *", async () => {

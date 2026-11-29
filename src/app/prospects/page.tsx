@@ -1166,7 +1166,7 @@ export default function ProspectsPage() {
 
   async function handleEnrichBatch() {
     setShowEnrichConfirm(false);
-    setEnrichProgress({ status: "running", target: enrichTarget, enriched: 0, failed: 0, noData: 0, currentProspect: t("prospects", "starting"), startedAt: Date.now() });
+    if (!isEnrichRunning) setEnrichProgress({ status: "running", target: enrichTarget, enriched: 0, failed: 0, noData: 0, currentProspect: t("prospects", "starting"), startedAt: Date.now() });
     startEnrichPolling();
     try {
       const res = await fetch("/api/prospects/enrich", {
@@ -1177,17 +1177,16 @@ export default function ProspectsPage() {
       if (!res.ok) {
         const data = await res.json();
         alert(data.error || t("prospects", "errorStartEnrichment"));
-        dismissEnrich();
+        // Pas de dismiss : le suivi se recale sur l'état réel (un enrichissement déjà en cours reste affiché)
       }
       // Server returns immediately — polling handles progress tracking
     } catch {
-      dismissEnrich();
       alert(t("prospects", "networkError"));
     }
   }
 
   const handleEnrichOne = useCallback(async (prospectId: string) => {
-    setEnrichProgress({ status: "running", target: 1, enriched: 0, failed: 0, noData: 0, currentProspect: "...", startedAt: Date.now() });
+    if (!isEnrichRunning) setEnrichProgress({ status: "running", target: 1, enriched: 0, failed: 0, noData: 0, currentProspect: "...", startedAt: Date.now() });
     startEnrichPolling();
     try {
       const res = await fetch("/api/prospects/enrich", {
@@ -1198,14 +1197,12 @@ export default function ProspectsPage() {
       if (!res.ok) {
         const data = await res.json();
         alert(data.error || t("prospects", "errorEnrichment"));
-        dismissEnrich();
       }
       // Server returns immediately — polling handles progress tracking
     } catch {
-      dismissEnrich();
       alert(t("prospects", "errorEnrichment"));
     }
-  }, [setEnrichProgress, startEnrichPolling, dismissEnrich, t]);
+  }, [setEnrichProgress, startEnrichPolling, isEnrichRunning, t]);
 
   const handleEmailClick = useCallback((p: ProspectListItem) => {
     handleSelectProspect(p);
@@ -1416,9 +1413,11 @@ export default function ProspectsPage() {
         return;
       }
 
-      // Server started background processing — polling will track progress
-      setEnrichProgress({ status: "running", target: allIds.length, enriched: 0, failed: 0, noData: 0, currentProspect: t("prospects", "starting"), startedAt: Date.now() });
+      // File persistante en base : le suivi lit l'avancement réel (ajout à un enrichissement en cours inclus)
+      if (!isEnrichRunning) setEnrichProgress({ status: "running", target: data.total ?? allIds.length, enriched: 0, failed: 0, noData: 0, currentProspect: t("prospects", "starting"), startedAt: Date.now() });
       startEnrichPolling();
+      if (data.appended) alert(data.message);
+      if (data.warning) console.warn(data.warning);
     } catch (err) {
       console.error("Failed to start enrichment:", err);
       alert(t("prospects", "networkError"));
