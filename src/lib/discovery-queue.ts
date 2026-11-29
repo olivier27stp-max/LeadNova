@@ -20,6 +20,7 @@ import {
   loadTargetingSettings, loadQueryMemory, rememberCityQueries, searchCity, processCity, buildPageCache,
   ECONOMIC_PLAN, LEGACY_PLAN,
   type CitySearch, type CityContext, type SearchPlan, type TargetingSettings, type KeptSummary, type QueryStat,
+  type SearchResult,
 } from "@/lib/discovery";
 import { expandSearchTerms } from "@/lib/discovery-terms";
 import { runAgeTargetingForBatch } from "@/lib/age-targeting";
@@ -92,6 +93,18 @@ async function assertNoActiveJob(workspaceId: string) {
 
 const json = (v: unknown) => v as Prisma.InputJsonValue;
 
+/** Deux lancements simultanés : l'index unique partiel (un travail actif par espace) refuse le 2e. */
+async function createJob(data: Prisma.DiscoveryJobUncheckedCreateInput) {
+  try {
+    return await prisma.discoveryJob.create({ data });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2002") {
+      throw new DiscoveryConflictError("Une découverte ou un banc d'essai est déjà en cours pour cet espace de travail. Attendez qu'il se termine ou arrêtez-le.");
+    }
+    throw err;
+  }
+}
+
 // ─── Mise en file ───
 
 export async function enqueueDiscovery(o: {
@@ -109,27 +122,29 @@ export async function enqueueDiscovery(o: {
   if (cities.length === 0) {
     throw new DiscoveryInputError("Aucune ville configurée dans Ciblage. Allez dans Paramètres > Ciblage pour ajouter des villes.");
   }
+  if (targeting.keywords.length === 0 && targeting.searchQueries.length === 0) {
+    throw new DiscoveryInputError("Aucun mot-clé ou requête configuré dans Ciblage. Allez dans Paramètres > Ciblage pour ajouter les mots-clés du métier.");
+  }
   const auto = targeting.autoTerms !== false;
+  const wide = targeting.wideSearch !== false;
   const { terms, added } = await expandSearchTerms(o.workspaceId, targeting.keywords, auto);
   const settings: JobSettings = {
     targeting,
     terms,
     addedTerms: added,
     targetCities: cities,
-    plan: auto ? ECONOMIC_PLAN : { ...ECONOMIC_PLAN, autoTerms: false },
+    plan: { ...ECONOMIC_PLAN, autoTerms: auto, neighbours: wide, adaptiveDepth: wide },
     companyAge: targeting.companyAge ?? null,
   };
-  const job = await prisma.discoveryJob.create({
-    data: {
-      workspaceId: o.workspaceId,
-      kind: "discover",
-      target: o.target,
-      campaignId: o.campaignId || null,
-      batchId: generateBatchId(),
-      industry: o.industry || null,
-      settings: json(settings),
-      current: cities[0],
-    },
+  const job = await createJob({
+    workspaceId: o.workspaceId,
+    kind: "discover",
+    target: o.target,
+    campaignId: o.campaignId || null,
+    batchId: generateBatchId(),
+    industry: o.industry || null,
+    settings: json(settings),
+    current: cities[0],
   });
   await prisma.discoveryTask.createMany({
     data: cities.map((city, ord) => ({ jobId: job.id, workspaceId: o.workspaceId, city, ord })),
@@ -185,9 +200,7 @@ export async function enqueueBenchmark(o: { workspaceId: string; pairs?: Benchma
     plan: ECONOMIC_PLAN,
     pairs,
   };
-  const job = await prisma.discoveryJob.create({
-    data: { workspaceId: o.workspaceId, kind: "benchmark", target: 0, batchId: generateBatchId(), settings: json(settings), current: pairs[0]?.label },
-  });
+  const job = await createJob({ workspaceId: o.workspaceId, kind: "benchmark", target: 0, batchId: generateBatchId(), settings: json(settings), current: pairs[0]?.label });
   await prisma.discoveryTask.createMany({
     data: pairs.flatMap((p, i) => [
       { jobId: job.id, workspaceId: o.workspaceId, city: p.city, ord: i * 2, config: "apres" },
@@ -210,11 +223,17 @@ export async function enqueueBenchmark(o: { workspaceId: string; pairs?: Benchma
 
 export async function cancelDiscovery(workspaceId: string, kind: "discover" | "benchmark" = "discover"): Promise<boolean> {
   const job = await prisma.discoveryJob.findFirst({
-    where: { workspaceId, kind, status: "RUNNING" },
+    where: { workspaceId, kind, status: { in: ["RUNNING", "FINALIZING"] } },
     orderBy: { createdAt: "desc" },
   });
   if (!job) return false;
-  await prisma.discoveryJob.update({ where: { id: job.id }, data: { status: "CANCELLING", phase: "Arrêt en cours…" } });
+  if (job.status === "FINALIZING") {
+    // Recherches finies : on arrête la recherche des années (payante) ; le rattachement déjà fait reste
+    await prisma.discoveryJob.update({ where: { id: job.id }, data: { cancelRequested: true, phase: "Arrêt en cours…" } });
+    state().cancelled.add(job.id);
+    return true;
+  }
+  await prisma.discoveryJob.update({ where: { id: job.id }, data: { status: "CANCELLING", cancelRequested: true, phase: "Arrêt en cours…" } });
   state().cancelled.add(job.id);
   await prisma.discoveryTask.updateMany({
     where: { jobId: job.id, status: "PENDING" },
@@ -385,6 +404,20 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
     return chain;
   };
   const isCancelled = () => stopRequested || s.cancelled.has(job.id);
+  // Résultats payés gardés après chaque vague de recherches (un redémarrage en pleine ville ne les repaie pas)
+  let prevRecords = 0;
+  const withPrev = (sr: CitySearch): CitySearch => ({ ...sr, records: prevRecords + sr.records });
+  const onCheckpoint = (partial: CitySearch): Promise<void> => {
+    chain = chain.then(async () => {
+      try {
+        await prisma.discoveryTask.update({
+          where: { id: task.id },
+          data: { raw: json(withPrev(partial)), lockedUntil: new Date(now().getTime() + TASK_LEASE_MS) },
+        });
+      } catch { /* la sauvegarde finale suit */ }
+    });
+    return chain;
+  };
 
   try {
     await prisma.discoveryJob.update({ where: { id: job.id }, data: { current: label, phase: "Recherches Google Maps…" } });
@@ -398,6 +431,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
           plan: before ? LEGACY_PLAN : ECONOMIC_PLAN,
           isCancelled,
           onPhase,
+          onCheckpoint,
           ignoreExisting: true,
         }
       : {
@@ -410,25 +444,44 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
           industry: job.industry ?? undefined,
           isCancelled,
           onPhase,
+          onCheckpoint,
           memory: await loadQueryMemory(job.workspaceId, now()),
+          // Cible : on cesse de chercher dans la ville vers 2× le nombre de nouveaux prospects encore voulus
+          wantNew: job.target > 0 ? Math.max(0, job.target - job.newCount) : undefined,
         };
+    const cache = new Map<string, SearchResult[]>();
     if (pair && before) {
       const after = await prisma.discoveryTask.findFirst({ where: { jobId: job.id, ord: task.ord - 1 }, select: { raw: true } });
-      if (after?.raw) ctx.pageCache = buildPageCache(after.raw as unknown as CitySearch);
+      if (after?.raw) for (const [k, v] of buildPageCache(after.raw as unknown as CitySearch)) cache.set(k, v);
     }
 
     // Résultats déjà payés (reprise après un redémarrage) : on ne recherche pas une 2e fois
     let search = task.raw as CitySearch | null;
+    if (search && search.complete === false && !isCancelled()) {
+      // Ville interrompue en pleine recherche : les pages reçues sont réutilisées, seules les suivantes sont payées
+      for (const [k, v] of buildPageCache(search)) cache.set(k, v);
+      prevRecords = search.records ?? 0;
+      search = null;
+    }
+    if (cache.size) ctx.pageCache = cache;
     if (!search) {
-      search = await searchCity(ctx);
+      search = withPrev(await searchCity(ctx));
+      await chain;
       await prisma.discoveryTask.update({ where: { id: task.id }, data: { raw: json(search) } });
     }
-    const outcome = await processCity(ctx, search, { batchId: job.batchId, dryRun: benchmark });
+    // Prospects déjà apportés par une AUTRE ville de cette découverte (une reprise de la même ville reste « nouveau »)
+    const jobProspectIds = benchmark
+      ? undefined
+      : new Set((await prisma.discoveryJobProspect.findMany({ where: { jobId: job.id }, select: { prospectId: true, taskId: true } }))
+          .filter((l) => l.taskId !== task.id)
+          .map((l) => l.prospectId));
+    const outcome = await processCity(ctx, search, { batchId: job.batchId, dryRun: benchmark, jobProspectIds });
     await chain;
-    const cancelled = outcome.cancelled || isCancelled();
+    const cancelled = outcome.cancelled || isCancelled() || search.complete === false && !search.quotaError;
 
     const knownIds = outcome.known.filter((id) => !outcome.created.includes(id));
-    const reusedIds = outcome.reused.filter((id) => !outcome.created.includes(id) && !knownIds.includes(id));
+    const reusedIds = outcome.reused.filter((id) => !outcome.created.includes(id) && !knownIds.includes(id) && !jobProspectIds?.has(id));
+    // Écritures dans un ordre sûr : liens et mémoire (idempotents), puis la ville terminée, puis les rejets (une seule fois)
     if (!benchmark) {
       const links = [
         ...outcome.created.map((prospectId) => ({ prospectId, kind: "NEW" })),
@@ -437,25 +490,12 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
       ];
       if (links.length) {
         await prisma.discoveryJobProspect.createMany({
-          data: links.map((l) => ({ ...l, jobId: job.id, workspaceId: job.workspaceId })),
+          data: links.map((l) => ({ ...l, jobId: job.id, workspaceId: job.workspaceId, taskId: task.id })),
           skipDuplicates: true,
         });
       }
-      if (outcome.rejections.length) {
-        await prisma.discoveryRejection.createMany({
-          data: outcome.rejections.map((r) => ({
-            jobId: job.id,
-            workspaceId: job.workspaceId,
-            companyName: r.companyName.slice(0, 300),
-            city: r.city || null,
-            stage: r.stage,
-            reason: r.reason.slice(0, 500),
-            data: json(r.data),
-          })),
-        });
-      }
-      // Mémoire APRÈS l'enregistrement : une ville arrêtée en route ne bloque aucune recherche
-      if (!cancelled) await rememberCityQueries(job.workspaceId, task.city, outcome.perQuery, now());
+      // Mémoire APRÈS l'enregistrement, seulement si la ville a fini ses recherches
+      if (search.complete !== false) await rememberCityQueries(job.workspaceId, task.city, outcome.perQuery, now());
     }
 
     const stats = {
@@ -476,15 +516,24 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
       where: { id: task.id },
       data: { status: cancelled ? "CANCELLED" : "DONE", stats: json(stats), newCount: outcome.created.length, error: null, lockedUntil: null, finishedAt: now() },
     });
-    await prisma.discoveryJob.update({
-      where: { id: job.id },
-      data: {
-        foundCount: { increment: outcome.found },
-        newCount: { increment: outcome.created.length },
-        knownCount: { increment: knownIds.length + reusedIds.length },
-        filteredOut: { increment: outcome.rejections.length },
-      },
-    });
+    if (!benchmark && outcome.rejections.length) {
+      try {
+        await prisma.discoveryRejection.createMany({
+          data: outcome.rejections.map((r) => ({
+            jobId: job.id,
+            workspaceId: job.workspaceId,
+            companyName: r.companyName.slice(0, 300),
+            city: r.city || null,
+            stage: r.stage,
+            reason: r.reason.slice(0, 500),
+            data: json(r.data),
+          })),
+        });
+      } catch (err) {
+        console.error(`[discovery-queue] rejets de ${label} non enregistrés :`, err instanceof Error ? err.message : err);
+      }
+    }
+    await refreshJobCounters(job.id);
     if (search.quotaError) await stopForQuota(job.id, job.workspaceId, search.quotaError, now());
   } catch (err) {
     await chain;
@@ -503,6 +552,23 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
     }
   }
   await finalizeJob(job.id, now());
+}
+
+/** Compteurs du travail = somme des villes terminées (recalculés : une ville reprise n'est jamais comptée deux fois). */
+async function refreshJobCounters(jobId: string) {
+  const tasks = await prisma.discoveryTask.findMany({
+    where: { jobId, status: { in: ["DONE", "CANCELLED"] } },
+    select: { stats: true },
+  });
+  let found = 0, created = 0, known = 0, rejected = 0;
+  for (const t of tasks) {
+    const st = (t.stats ?? {}) as TaskStats;
+    found += st.found ?? 0;
+    created += st.created ?? 0;
+    known += (st.known ?? 0) + (st.reused ?? 0);
+    rejected += st.rejected ?? 0;
+  }
+  await prisma.discoveryJob.update({ where: { id: jobId }, data: { foundCount: found, newCount: created, knownCount: known, filteredOut: rejected } });
 }
 
 /** Clé refusée ou crédits épuisés : toutes les villes suivantes échoueraient (et coûteraient un appel chacune). */
@@ -562,14 +628,25 @@ export async function finalizeJob(jobId: string, at: Date = new Date()): Promise
     data: { status: "FINALIZING", phase: "Finalisation…", lockedUntil: new Date(at.getTime() + FINALIZE_LEASE_MS) },
   });
   if (won.count === 0) return;
-  const cancelled = !job.error && (await prisma.discoveryTask.count({ where: { jobId, status: "CANCELLED" } })) > 0;
+  const cancelled = !job.error && (job.cancelRequested || (await prisma.discoveryTask.count({ where: { jobId, status: "CANCELLED" } })) > 0);
+  // Aucune ville réussie et au moins une en échec : le travail a échoué (pas « terminé » avec 0 résultat)
+  let error = job.error;
+  if (!error && !cancelled && (await prisma.discoveryTask.count({ where: { jobId, status: "DONE" } })) === 0) {
+    const failed = await prisma.discoveryTask.findFirst({ where: { jobId, status: "FAILED" }, orderBy: { ord: "asc" }, select: { error: true } });
+    if (failed) {
+      error = `Aucune ville n'a pu être cherchée : ${failed.error || "erreur inconnue"}`.slice(0, 500);
+      await prisma.discoveryJob.update({ where: { id: jobId }, data: { error } });
+    }
+  }
 
   try {
-    const result = job.kind === "benchmark" ? await finalizeBenchmark(job) : await finalizeDiscovery(job, cancelled);
+    const result = job.kind === "benchmark" ? await finalizeBenchmark(job) : await finalizeDiscovery({ ...job, error }, cancelled);
+    // « Arrêter » cliqué pendant la finalisation
+    const late = !cancelled && !error && ((await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: { cancelRequested: true } }))?.cancelRequested ?? false);
     await prisma.discoveryJob.update({
       where: { id: jobId },
       data: {
-        status: job.error ? "FAILED" : cancelled ? "CANCELLED" : "DONE",
+        status: error ? "FAILED" : cancelled || late ? "CANCELLED" : "DONE",
         result: json(result),
         finishedAt: new Date(),
         lockedUntil: null,
@@ -620,7 +697,7 @@ function aggregate(tasks: { stats: unknown }[]) {
 }
 
 /** Prospects déjà connus qu'une nouvelle campagne peut prendre : jamais contactés et dans aucune autre campagne. */
-async function eligibleKnown(workspaceId: string, campaignId: string, ids: string[]): Promise<string[]> {
+export async function eligibleKnown(workspaceId: string, campaignId: string, ids: string[]): Promise<string[]> {
   if (ids.length === 0) return [];
   const free = await prisma.prospect.findMany({
     where: { id: { in: ids }, workspaceId, archivedAt: null, status: { in: ["NEW", "ENRICHED"] } },
@@ -664,7 +741,11 @@ async function incrementDiscoveryUsage(workspaceId: string, count: number) {
 async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Record<string, unknown>> {
   const settings = job.settings as unknown as JobSettings;
   const links = await prisma.discoveryJobProspect.findMany({ where: { jobId: job.id }, select: { prospectId: true, kind: true } });
-  const newIds = links.filter((l) => l.kind === "NEW").map((l) => l.prospectId);
+  const linkedNew = links.filter((l) => l.kind === "NEW").map((l) => l.prospectId);
+  // Nouveaux archivés ou supprimés depuis (pendant la découverte) : jamais remis dans une campagne
+  const newIds = linkedNew.length
+    ? (await prisma.prospect.findMany({ where: { id: { in: linkedNew }, workspaceId: job.workspaceId, archivedAt: null }, select: { id: true } })).map((p) => p.id)
+    : [];
   const otherIds = links.filter((l) => l.kind !== "NEW").map((l) => l.prospectId);
 
   // Rattachement à la campagne : nouveaux prospects + prospects déjà connus encore libres
@@ -699,7 +780,7 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Recor
             companyAge: settings.companyAge,
             prospectIds: ids,
             // Arrêt demandé : pas de nouvelle recherche d'année, seulement les âges déjà connus
-            isCancelled: () => cancelled || state().cancelled.has(job.id),
+            isCancelled: () => cancelled || job.cancelRequested || state().cancelled.has(job.id),
           });
           addedToCampaign = res?.added ?? 0;
           ageMatched = res?.matched ?? null;
@@ -725,9 +806,10 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Recor
     }
   }
 
+  // Compteur mensuel : réclamé une seule fois (conditionnel), même si deux finalisations se croisent
   if (!job.usageCounted && job.newCount > 0) {
-    await incrementDiscoveryUsage(job.workspaceId, job.newCount);
-    await prisma.discoveryJob.update({ where: { id: job.id }, data: { usageCounted: true } });
+    const claim = await prisma.discoveryJob.updateMany({ where: { id: job.id, usageCounted: false }, data: { usageCounted: true } });
+    if (claim.count === 1) await incrementDiscoveryUsage(job.workspaceId, job.newCount);
   }
 
   const tasks = await prisma.discoveryTask.findMany({ where: { jobId: job.id }, orderBy: { ord: "asc" }, select: { city: true, status: true, stats: true } });

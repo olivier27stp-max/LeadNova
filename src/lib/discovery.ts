@@ -21,6 +21,8 @@ export interface TargetingSettings {
   maxQueriesPerCity?: number;
   /** Ajouter les catégories Google du métier aux mots-clés (défaut oui) */
   autoTerms?: boolean;
+  /** Municipalités voisines + pages suivantes (défaut oui ; non = recherche la moins chère) */
+  wideSearch?: boolean;
 }
 
 export const COMPANY_AGE_VALUES = ["lt3", "gte3", "lt5", "gte5", "gte10"] as const;
@@ -63,6 +65,7 @@ export async function loadTargetingSettings(workspaceId?: string | null): Promis
       companyAge: (COMPANY_AGE_VALUES as readonly string[]).includes(targeting.companyAge as string) ? (targeting.companyAge as string) : undefined,
       maxQueriesPerCity: clampQueriesPerCity(targeting.maxQueriesPerCity),
       autoTerms: targeting.autoTerms !== false,
+      wideSearch: targeting.wideSearch !== false,
     };
   } catch {
     return empty;
@@ -94,13 +97,12 @@ export interface QueryMemory {
  */
 export async function loadQueryMemory(workspaceId: string, now: Date = new Date()): Promise<QueryMemory> {
   const recent = new Map<string, string[]>();
-  try {
-    const rows = await prisma.discoveryQuery.findMany({
-      where: { workspaceId, lastRunAt: { gte: new Date(now.getTime() - QUERY_REPEAT_DAYS * 86400000) } },
-      select: { queryKey: true, prospectIds: true },
-    });
-    for (const r of rows) recent.set(r.queryKey, Array.isArray(r.prospectIds) ? (r.prospectIds as string[]) : []);
-  } catch { /* sans mémoire : on cherche tout */ }
+  // Pas de try/catch : sans mémoire, la ville repaierait toutes ses recherches ; mieux vaut la réessayer
+  const rows = await prisma.discoveryQuery.findMany({
+    where: { workspaceId, lastRunAt: { gte: new Date(now.getTime() - QUERY_REPEAT_DAYS * 86400000) } },
+    select: { queryKey: true, prospectIds: true },
+  });
+  for (const r of rows) recent.set(r.queryKey, Array.isArray(r.prospectIds) ? (r.prospectIds as string[]) : []);
   return { recent };
 }
 
@@ -441,6 +443,42 @@ interface OutscraperResult {
   google_id?: string;
 }
 
+const OUTSCRAPER_TIMEOUT_MS = 90_000;
+const OUTSCRAPER_POLL_MAX_MS = 4 * 60_000;
+/** Intervalle de relecture (5 s ; OUTSCRAPER_POLL_MS pour les tests) */
+const pollInterval = () => Number(process.env.OUTSCRAPER_POLL_MS) || 5_000;
+
+/** Erreur annoncée dans une réponse 2xx ({ error: true, errorMessage }) ou recherche terminée en échec. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function outscraperPayload(data: any): any {
+  if (data?.error === true) throw new Error(`Outscraper : ${String(data.errorMessage || "erreur").slice(0, 200)}`);
+  if (data?.status === "Failure") throw new Error("Outscraper : recherche terminée en échec (aucun résultat)");
+  return data;
+}
+
+/** Relit une recherche « en attente » toutes les 5 s (4 min au plus). Le message contient « en attente » : jamais de nouvel essai payant. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function pollOutscraper(pending: { id?: string; results_location?: string }, apiKey: string): Promise<any> {
+  const url = pending.results_location || `https://api.outscraper.cloud/requests/${encodeURIComponent(pending.id!)}`;
+  if (!/^https:\/\/[a-z0-9.-]*outscraper\.(cloud|com|net)\//i.test(url)) throw new Error("Outscraper : adresse de résultat inattendue (en attente)");
+  const deadline = Date.now() + OUTSCRAPER_POLL_MAX_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollInterval()));
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { "X-API-KEY": apiKey }, signal: AbortSignal.timeout(30_000) });
+    } catch {
+      continue; // relecture gratuite : on réessaie au prochain tour
+    }
+    if (res.status === 204) throw new Error("Outscraper : recherche terminée en échec (aucun résultat)");
+    if (!res.ok) continue;
+    const body = await res.json().catch(() => null);
+    if (!body || body.status === "Pending") continue;
+    return body;
+  }
+  throw new Error("Outscraper : recherche toujours en attente après 4 min (non relancée pour ne pas la payer deux fois)");
+}
+
 async function searchViaOutscraper(query: string, city: string, apiKey: string, region = "CA", lang = "fr", page: SearchPage = {}): Promise<SearchResult[]> {
   // Avoid duplicating city if query already contains it
   const cityLower = city.toLowerCase();
@@ -456,10 +494,11 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
   // Page suivante (résultats 21 à 40…) : Outscraper saute les N premiers (multiple de 20)
   if (page.skip) params.set("skipPlaces", String(page.skip));
 
+  // Un délai dépassé n'annule PAS la recherche chez Outscraper (elle est facturée) : délai large, jamais de nouvel essai
   const res = await fetch(`https://api.outscraper.cloud/google-maps-search?${params}`, {
     method: "GET",
     headers: { "X-API-KEY": apiKey },
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(OUTSCRAPER_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -469,7 +508,10 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
     throw new Error(`Outscraper API error: ${res.status} - ${text}`);
   }
 
-  const data = await res.json();
+  let data = res.status === 204 ? { status: "Failure" } : await res.json();
+  // Recherche longue : Outscraper répond « Pending » (202) avec l'adresse du résultat ; on la relit (gratuit) au lieu de repayer
+  if (data?.status === "Pending" && (data.results_location || data.id)) data = await pollOutscraper(data, apiKey);
+  data = outscraperPayload(data);
   // Outscraper returns { data: [[...results]] } for search-v3
   const results: OutscraperResult[] | null = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : null);
   // Réponse 200 sans liste : une erreur, pas « 0 résultat » (sinon la recherche serait crue faite)
@@ -653,7 +695,8 @@ export function buildCityQueries(city: string, settings: TargetingSettings, term
       add(main, { query: `${t} région de ${city}`, kind: "main", locality: city, term: t });
     }
   }
-  const out = main.slice(0, settings.maxQueriesPerCity ?? DEFAULT_QUERIES_PER_CITY);
+  // Pas de plafond ici : searchCity l'applique APRÈS la mémoire (les mots-clés suivants ont leur tour)
+  const out = main;
   if (!plan.neighbours || terms.length === 0 || municipalityPopulation(city) >= NEIGHBOUR_MAX_POP) return out;
   const neighbours = neighbourMunicipalities(city, { radiusKm: NEIGHBOUR_RADIUS_KM, max: NEIGHBOURS_MAX, minPop: 1000, exclude: targetCities });
   for (const t of terms.slice(0, NEIGHBOUR_TERMS)) {
@@ -678,8 +721,12 @@ export interface CityContext {
   memory?: QueryMemory;
   /** Banc d'essai : mesurer comme si la liste était vide (les prospects déjà connus comptent comme trouvés) */
   ignoreExisting?: boolean;
-  /** Banc d'essai : pages Google Maps déjà reçues (même recherche = mêmes résultats, sans repayer) */
+  /** Pages Google Maps déjà reçues (reprise après redémarrage, banc d'essai) : réutilisées sans repayer */
   pageCache?: Map<string, SearchResult[]>;
+  /** Nouveaux prospects encore voulus : on arrête de chercher dans la ville vers 2× ce nombre (cible de la découverte) */
+  wantNew?: number;
+  /** Sauvegarde des recherches déjà payées après chaque vague (un redémarrage ne les repaie pas) */
+  onCheckpoint?: (partial: CitySearch) => Promise<void>;
 }
 
 export interface QueryStat {
@@ -703,8 +750,10 @@ export interface CitySearch {
   avoided: number;
   /** Clé ou crédits refusés : toute la découverte doit s'arrêter */
   quotaError?: string;
-  /** Page reçue → positions [début, fin) dans results (banc d'essai : réutilisée par la mesure « avant ») */
+  /** Page reçue → positions [début, fin) dans results (reprise, mesure « avant » du banc d'essai) */
   pages?: Record<string, [number, number]>;
+  /** false = sauvegarde en cours de route (la ville n'a pas fini ses recherches) */
+  complete?: boolean;
 }
 
 const pageKey = (query: string, skip = 0) => `${queryKey(query)}#${skip}`;
@@ -716,11 +765,12 @@ export function buildPageCache(search: CitySearch): Map<string, SearchResult[]> 
   return cache;
 }
 
+type Existing = { id: string; archived: boolean; batchId: string | null };
 type ExistingIndex = {
-  byPlace: Map<string, { id: string; archived: boolean }>;
-  byName: Map<string, { id: string; archived: boolean }>;
-  byPhone: Map<string, { id: string; archived: boolean }>;
-  bySite: Map<string, { id: string; archived: boolean }>;
+  byPlace: Map<string, Existing>;
+  byName: Map<string, Existing>;
+  byPhone: Map<string, Existing>;
+  bySite: Map<string, Existing>;
 };
 
 const nameCityKey = (name: string, city: string) => `${name.toLowerCase().trim()}|${(city || "").toLowerCase().trim()}`;
@@ -733,12 +783,12 @@ async function loadExisting(workspaceId: string, ignore = false): Promise<Existi
   if (ignore) return { byPlace: new Map(), byName: new Map(), byPhone: new Map(), bySite: new Map() };
   const rows = await prisma.prospect.findMany({
     where: { workspaceId },
-    select: { id: true, companyName: true, city: true, phone: true, website: true, googlePlaceId: true, archivedAt: true },
+    select: { id: true, companyName: true, city: true, phone: true, website: true, googlePlaceId: true, archivedAt: true, importBatchId: true },
   });
   const idx: ExistingIndex = { byPlace: new Map(), byName: new Map(), byPhone: new Map(), bySite: new Map() };
   // Les prospects actifs passent devant les archivés (même entreprise inscrite deux fois)
   for (const p of [...rows].sort((a, b) => (a.archivedAt ? 1 : 0) - (b.archivedAt ? 1 : 0)).reverse()) {
-    const v = { id: p.id, archived: !!p.archivedAt };
+    const v: Existing = { id: p.id, archived: !!p.archivedAt, batchId: p.importBatchId ?? null };
     if (p.googlePlaceId) idx.byPlace.set(p.googlePlaceId, v);
     idx.byName.set(nameCityKey(p.companyName, p.city || ""), v);
     const ph = phoneKey(p.phone);
@@ -749,7 +799,7 @@ async function loadExisting(workspaceId: string, ignore = false): Promise<Existi
   return idx;
 }
 
-function findExisting(idx: ExistingIndex, r: SearchResult): { id: string; archived: boolean } | null {
+function findExisting(idx: ExistingIndex, r: SearchResult): Existing | null {
   if (r.placeId && idx.byPlace.has(r.placeId)) return idx.byPlace.get(r.placeId)!;
   const byName = idx.byName.get(nameCityKey(r.companyName, r.city));
   if (byName) return byName;
@@ -758,6 +808,11 @@ function findExisting(idx: ExistingIndex, r: SearchResult): { id: string; archiv
   const site = websiteKey(r.website);
   if (site && idx.bySite.has(site)) return idx.bySite.get(site)!;
   return null;
+}
+
+/** Prospect déjà dans la liste pour ce résultat (identifiant Google, nom + ville, téléphone ou site) : repêchage. */
+export async function findExistingProspect(workspaceId: string, r: SearchResult): Promise<Existing | null> {
+  return findExisting(await loadExisting(workspaceId), r);
 }
 
 // ─── Pertinence (partagée par l'arrêt anticipé et les filtres) ───
@@ -850,13 +905,19 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const planned = buildCityQueries(ctx.city, ctx.settings, ctx.terms, ctx.plan, ctx.targetCities, isOutscraper);
   const skipped: CitySearch["skipped"] = [];
   const toRun: PlannedQuery[] = [];
+  const cap = ctx.settings.maxQueriesPerCity ?? DEFAULT_QUERIES_PER_CITY;
+  let mainCount = 0;
   for (const q of planned) {
     const recent = ctx.memory?.recent.get(queryKey(q.query));
-    if (recent) skipped.push({ query: q.query, prospectIds: recent });
-    else toRun.push(q);
+    if (recent) { skipped.push({ query: q.query, prospectIds: recent }); continue; }
+    if (q.kind === "main") {
+      if (mainCount >= cap) continue;
+      mainCount++;
+    }
+    toRun.push(q);
   }
-  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: 0, pages: {} };
-  if (toRun.length === 0) return out;
+  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: 0, pages: {}, complete: false };
+  if (toRun.length === 0) { out.complete = true; return out; }
 
   const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
   const words = tradeWords(ctx);
@@ -878,6 +939,10 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   let stopAll = false;
   let done = 0;
   const total = toRun.length;
+  // Cible de la découverte : assez d'entreprises nouvelles et pertinentes → plus de nouvelles recherches dans la ville
+  let relevantTotal = 0;
+  const enough = () => ctx.wantNew != null && relevantTotal >= Math.max(1, ctx.wantNew) * 2;
+  const checkpoint = async () => { if (ctx.onCheckpoint) await ctx.onCheckpoint({ ...out, complete: false }); };
 
   const fetchPage = async (q: PlannedQuery, page: SearchPage = {}): Promise<{ rs: SearchResult[]; cached: boolean } | null> => {
     const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
@@ -889,9 +954,10 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         if (error instanceof CancelledError) { stopAll = true; return null; }
         if (error instanceof DiscoveryQuotaError) { out.quotaError = error.message; stopAll = true; return null; }
         const message = error instanceof Error ? error.message : String(error);
-        // Erreur passagère (délai, 429, 5xx) : un nouvel essai après une courte pause
-        if (attempt === 1 && /429|5\d\d|timeout|aborted|fetch failed|ECONN|sans données/i.test(message)) {
-          await new Promise((r) => setTimeout(r, 3000));
+        // Nouvel essai seulement quand la recherche n'a sûrement pas été faite (limite 429, passerelle, réseau).
+        // Jamais après un délai dépassé ou une réponse « en attente » : Outscraper l'aurait faite (et facturée) deux fois.
+        if (attempt === 1 && !/timeout|aborted|en attente/i.test(message) && /\b(429|502|503|504)\b|fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(message)) {
+          await new Promise((r) => setTimeout(r, /429/.test(message) ? 5000 : 3000));
           continue;
         }
         if (/429/.test(message)) { out.quotaError = "Outscraper refuse les recherches (429 : limite atteinte). Réessaie plus tard."; stopAll = true; }
@@ -926,10 +992,12 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         if (relevant) rel++;
         if (ctx.plan.earlyStop === "legacy" ? fresh : relevant) freshForStop++;
       }
+      relevantTotal += rel;
       stat.received += page.length;
       stat.relevantNew += rel;
       stat.pages++;
-      if (!cached) out.records += page.length;
+      // Outscraper facture une recherche vide comme 1 résultat
+      if (!cached) out.records += isOutscraper ? Math.max(1, page.length) : page.length;
       out.pages![pageKey(q.query, skip)] = [out.results.length, out.results.length + page.length];
       out.results.push(...page);
       return rel;
@@ -941,11 +1009,12 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       let lastRel = absorb(page1, 0, first.cached);
       let last = page1;
       // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
-      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll &&
+      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll && !enough() &&
              last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
         const skip = stat.received;
         const next = await fetchPage(q, { limit: PAGE_SIZE, skip });
-        if (!next || next.rs.length === 0) break;
+        if (!next) break;
+        if (next.rs.length === 0) { if (!next.cached) out.records += 1; break; }
         if ((next.rs[0].placeId && next.rs[0].placeId === page1[0]?.placeId) || next.rs[0].companyName === page1[0]?.companyName) {
           skipUnsupported = true; // l'API a renvoyé la même page : on ne repaiera plus de pages suivantes
           console.warn("[discovery] skipPlaces ignoré par Outscraper : pages suivantes désactivées");
@@ -971,9 +1040,11 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   let next = 0;
   while (!stopAll && next < main.length) {
     if (ctx.isCancelled()) { stopAll = true; break; }
+    if (enough()) { out.avoided += main.length - next; break; }
     const wave = main.slice(next, next + (next === 0 ? 1 : isOutscraper ? CONCURRENCY : 1));
     next += wave.length;
     const counts = await Promise.all(wave.map(exec));
+    await checkpoint();
     const received = counts.reduce((s, [n]) => s + n, 0);
     const fresh = counts.reduce((s, [, f]) => s + f, 0);
     const exhausted = ctx.plan.earlyStop === "legacy"
@@ -990,18 +1061,28 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const firstTerm = neighbours[0]?.term;
   const firstPass = neighbours.filter((q) => q.term === firstTerm);
   const productive = new Set<string>();
+  let ranNeighbours = 0;
   for (let i = 0; i < firstPass.length && !stopAll; i += CONCURRENCY) {
     if (ctx.isCancelled()) { stopAll = true; break; }
+    if (enough()) break;
     const wave = firstPass.slice(i, i + CONCURRENCY);
+    ranNeighbours += wave.length;
     const counts = await Promise.all(wave.map(exec));
     wave.forEach((q, j) => { if (counts[j][1] >= 2) productive.add(q.locality); });
+    await checkpoint();
   }
   const secondPass = neighbours.filter((q) => q.term !== firstTerm && productive.has(q.locality));
-  out.avoided += neighbours.length - firstPass.length - secondPass.length;
   for (let i = 0; i < secondPass.length && !stopAll; i += CONCURRENCY) {
     if (ctx.isCancelled()) { stopAll = true; break; }
-    await Promise.all(secondPass.slice(i, i + CONCURRENCY).map(exec));
+    if (enough()) break;
+    const wave = secondPass.slice(i, i + CONCURRENCY);
+    ranNeighbours += wave.length;
+    await Promise.all(wave.map(exec));
+    await checkpoint();
   }
+  if (!stopAll) out.avoided += neighbours.length - ranNeighbours;
+  // Arrêtée en route (« Arrêter », clé refusée) : la ville n'a pas fini ses recherches
+  out.complete = !stopAll;
   return out;
 }
 
@@ -1085,9 +1166,15 @@ export async function createProspectFromResult(
   }
 }
 
-export async function processCity(ctx: CityContext, search: CitySearch, opts: { batchId?: string; dryRun?: boolean } = {}): Promise<CityOutcome> {
+export async function processCity(
+  ctx: CityContext,
+  search: CitySearch,
+  opts: { batchId?: string; dryRun?: boolean; /** Prospects déjà rattachés à cette découverte (villes précédentes) */ jobProspectIds?: Set<string> } = {}
+): Promise<CityOutcome> {
   const words = tradeWords(ctx);
   const out: CityOutcome = { found: 0, created: [], known: [], reused: [], kept: [], rejections: [], drops: {}, perQuery: [], cancelled: false, errors: [] };
+  // Recherches à ne pas mémoriser (un de leurs résultats n'a pas été enregistré ou vérifié) : la prochaine découverte les refait
+  const failedQueries = new Set<string>();
   const drop = (stage: string) => { out.drops[stage] = (out.drops[stage] ?? 0) + 1; };
   const reject = (r: SearchResult, stage: string, reason: string) => {
     drop(stage);
@@ -1118,6 +1205,14 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
   const seenSites = new Set<string>();
   for (const r of unique) {
     const ex = findExisting(existing, r);
+    if (ex && opts.jobProspectIds?.has(ex.id)) { drop("deja_dans_cette_decouverte"); continue; }
+    // Créé par CETTE découverte lors d'un essai interrompu (redémarrage) : il reste « nouveau »
+    if (ex && !ex.archived && opts.batchId && ex.batchId === opts.batchId) {
+      out.created.push(ex.id);
+      keptResults.push({ r, prospectId: ex.id });
+      out.kept.push({ name: r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, prospectId: ex.id, known: false });
+      continue;
+    }
     if (ex) {
       if (ex.archived) { drop("archive"); continue; }
       // Déjà connu : gardé pour la campagne s'il est pertinent pour CE métier (filtres rapides)
@@ -1151,9 +1246,19 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
   const tradeQuery = words.join(" ");
   const withSite = afterReviews.filter(({ r }) => r.website);
   const checked: { r: SearchResult }[] = afterReviews.filter(({ r }) => !r.website);
-  for (let i = 0; i < withSite.length && !ctx.isCancelled(); i += 10) {
-    await ctx.onPhase?.(`Vérification des sites web… (${i + 1}/${withSite.length})`);
+  // Arrêt demandé : plus de visite de site ; une catégorie générique non prouvée va aux rejets (repêchable), le reste est gardé
+  const skipCheck = (batch: { r: SearchResult; needsSiteProof?: boolean }[]) => {
+    for (const b of batch) {
+      if (b.needsSiteProof) {
+        reject(b.r, "verification_site", "Non vérifié : découverte arrêtée avant la visite du site");
+        for (const q of b.r._queries ?? []) failedQueries.add(q);
+      } else checked.push(b);
+    }
+  };
+  for (let i = 0; i < withSite.length; i += 10) {
     const batch = withSite.slice(i, i + 10);
+    if (ctx.isCancelled()) { out.cancelled = true; skipCheck(batch); continue; }
+    await ctx.onPhase?.(`Vérification des sites web… (${i + 1}/${withSite.length})`);
     try {
       const res = await untilCancelled(checkRelevanceBatch(
         batch.map(({ r, needsSiteProof }) => ({
@@ -1172,7 +1277,7 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
         else checked.push(b);
       });
     } catch (error) {
-      if (error instanceof CancelledError) { out.cancelled = true; break; }
+      if (error instanceof CancelledError) { out.cancelled = true; skipCheck(batch); continue; }
       console.error("[discovery] vérification des sites en échec, résultats gardés :", error);
       checked.push(...batch);
     }
@@ -1203,7 +1308,7 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
     }
   }
 
-  // Enregistrement (toute la ville : les résultats payés ne sont plus jamais jetés)
+  // Enregistrement (toute la ville, même après « Arrêter » : les résultats payés ne sont plus jamais jetés)
   await ctx.onPhase?.(opts.dryRun ? "Calcul du résultat…" : "Enregistrement des prospects…");
   for (const { r, local } of afterLocal) {
     if (!local.isValid && !local.needsReview) { reject(r, "nom_invalide", local.reason || "Nom refusé par la validation"); continue; }
@@ -1211,7 +1316,6 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
       out.kept.push({ name: local.cleanName || r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, known: false });
       continue;
     }
-    if (ctx.isCancelled()) { out.cancelled = true; break; }
     try {
       const saved = await createProspectFromResult(r, { workspaceId: ctx.workspaceId, batchId: opts.batchId, name: local.cleanName || r.companyName, confidence: local.confidence, needsReview: local.needsReview });
       if (!saved) { drop("archive"); continue; }
@@ -1223,13 +1327,15 @@ export async function processCity(ctx: CityContext, search: CitySearch, opts: { 
       const message = error instanceof Error ? error.message : "Erreur inconnue";
       console.error(`[discovery] enregistrement de « ${r.companyName} » en échec :`, error);
       out.errors.push(`${r.companyName}: ${message}`);
+      // Ses recherches ne sont pas mémorisées : la prochaine découverte la retrouvera
+      for (const q of r._queries ?? []) failedQueries.add(q);
     }
   }
 
   // Ce que chaque recherche a apporté (mémoire : une recherche refaite dans 30 jours réutilise ces prospects)
   const byQuery = new Map<string, string[]>();
   for (const { r, prospectId } of keptResults) for (const q of r._queries ?? []) byQuery.set(q, [...(byQuery.get(q) ?? []), prospectId]);
-  out.perQuery = search.queries.filter((q) => !q.error).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
+  out.perQuery = search.queries.filter((q) => !q.error && !failedQueries.has(q.query)).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
   out.known = [...new Set(out.known)];
   return out;
 }

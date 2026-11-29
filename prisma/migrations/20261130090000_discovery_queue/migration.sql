@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS "discovery_jobs" (
   "error" TEXT,
   "result" JSONB,
   "usageCounted" BOOLEAN NOT NULL DEFAULT false,
+  "cancelRequested" BOOLEAN NOT NULL DEFAULT false,
   "lockedUntil" TIMESTAMP(3),
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updatedAt" TIMESTAMP(3) NOT NULL,
@@ -30,6 +31,8 @@ CREATE TABLE IF NOT EXISTS "discovery_jobs" (
 );
 CREATE INDEX IF NOT EXISTS "discovery_jobs_workspaceId_createdAt_idx" ON "discovery_jobs"("workspaceId", "createdAt");
 CREATE INDEX IF NOT EXISTS "discovery_jobs_status_idx" ON "discovery_jobs"("status");
+-- Un seul travail actif par espace de travail (deux clics simultanés ne lancent pas deux découvertes payantes)
+CREATE UNIQUE INDEX IF NOT EXISTS "discovery_jobs_one_active_per_workspace" ON "discovery_jobs"("workspaceId") WHERE "status" IN ('RUNNING', 'CANCELLING', 'FINALIZING');
 
 CREATE TABLE IF NOT EXISTS "discovery_tasks" (
   "id" TEXT NOT NULL,
@@ -78,6 +81,7 @@ CREATE TABLE IF NOT EXISTS "discovery_job_prospects" (
   "workspaceId" TEXT NOT NULL,
   "prospectId" TEXT NOT NULL,
   "kind" TEXT NOT NULL,
+  "taskId" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "discovery_job_prospects_pkey" PRIMARY KEY ("id")
 );

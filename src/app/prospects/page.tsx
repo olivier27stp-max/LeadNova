@@ -1048,10 +1048,11 @@ export default function ProspectsPage() {
       }
       stopProgressPolling();
       const finalStatus = data.cancelled ? "cancelled" : "done";
-      setDiscoverProgress({ status: finalStatus, target: targetCount, found: data.total || data.found || 0, newCount: data.new || 0, filteredOut: data.filteredOut || 0, currentCity: "", round: data.rounds || 1, startedAt: discoverProgress?.startedAt || Date.now(), totalCities: discoverProgress?.totalCities || 1, completedCities: discoverProgress?.totalCities || 1 });
+      const rejectedCount = data.rejected ?? data.filteredOut ?? 0;
+      setDiscoverProgress({ status: finalStatus, target: targetCount, found: data.total || data.found || 0, newCount: data.new || 0, filteredOut: rejectedCount, currentCity: "", round: data.rounds || 1, startedAt: discoverProgress?.startedAt || Date.now(), totalCities: discoverProgress?.totalCities || 1, completedCities: discoverProgress?.totalCities || 1 });
       fetchProspects();
-      // Auto-clear progress after 5 seconds
-      setTimeout(() => setDiscoverProgress(null), 5000);
+      // Bilan affiché 5 s ; 2 min s'il y a des rejets (lien « Voir les entreprises rejetées »)
+      setTimeout(() => setDiscoverProgress(null), rejectedCount > 0 ? 120_000 : 5000);
       // 0 nouveau prospect : dire pourquoi au lieu d'un « terminé » muet
       if (!data.cancelled && (data.new || 0) === 0 && !data.attachedKnown) {
         const diag = data.diagnostics as { queriesAttempted?: number; queriesFailed?: number; queriesSkipped?: number; errors?: string[] } | undefined;

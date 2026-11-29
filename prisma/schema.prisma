@@ -874,6 +874,7 @@ model DiscoveryJob {
   error        String?
   result       Json?
   usageCounted Boolean   @default(false)
+  cancelRequested Boolean @default(false) // « Arrêter » pendant la finalisation (survit à un redémarrage)
   lockedUntil  DateTime? // bail de la finalisation (rattachement à la campagne)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -936,6 +937,7 @@ model DiscoveryJobProspect {
   workspaceId String
   prospectId  String
   kind        String // NEW | KNOWN | REUSED
+  taskId      String? // ville qui l'a apporté (une reprise de la même ville ne le compte pas comme doublon)
   createdAt   DateTime @default(now())
 
   @@unique([jobId, prospectId])

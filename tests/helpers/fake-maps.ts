@@ -102,6 +102,8 @@ export function roofingWorld(): Biz[] {
 export interface FakeMaps {
   /** Recherches Outscraper reçues (requête + saut) */
   calls: { query: string; skip: number; limit: number }[];
+  /** Relectures gratuites de recherches « en attente » (identifiants) */
+  polls: string[];
   /** Résultats facturés (nombre total renvoyé par Outscraper) */
   billed(): number;
   restore(): void;
@@ -111,14 +113,23 @@ export interface FakeMaps {
  * Remplace fetch : Outscraper simulé + sites web simulés.
  * `respond` permet de forcer une réponse (402, 200 sans données…) pour une recherche donnée.
  */
-export function installFakeMaps(world: Biz[], opts: { respond?: (query: string, skip: number) => Response | null; ignoreSkip?: boolean } = {}): FakeMaps {
+export function installFakeMaps(
+  world: Biz[],
+  opts: { respond?: (query: string, skip: number) => Response | null; ignoreSkip?: boolean; /** Relecture d'une recherche « Pending » (/requests/{id}) */ poll?: (id: string) => Response } = {}
+): FakeMaps {
   const original = globalThis.fetch;
   const calls: FakeMaps["calls"] = [];
+  const polls: string[] = [];
   let billed = 0;
   const zones = [...new Set(world.map((b) => b.zone)), "Saint-Germain-de-Grantham", "Notre-Dame-du-Bon-Conseil", "Saint-Théodore-d'Acton", "Victoriaville", "Saguenay"]
     .sort((a, b) => b.length - a.length);
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.startsWith("https://api.outscraper.cloud/requests/")) {
+      const id = decodeURIComponent(url.split("/requests/")[1] ?? "");
+      polls.push(id);
+      return opts.poll ? opts.poll(id) : Response.json({ id, status: "Pending" });
+    }
     if (url.startsWith("https://api.outscraper.cloud/")) {
       const u = new URL(url);
       const raw = u.searchParams.get("query") || "";
@@ -153,6 +164,7 @@ export function installFakeMaps(world: Biz[], opts: { respond?: (query: string, 
   }) as typeof fetch;
   return {
     calls,
+    polls,
     billed: () => billed,
     restore: () => { globalThis.fetch = original; },
   };

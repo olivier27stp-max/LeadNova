@@ -2,7 +2,8 @@ import { NextResponse, NextRequest } from "next/server";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { prisma } from "@/lib/db";
 import { logActivity } from "@/lib/activity";
-import { createProspectFromResult, type SearchResult } from "@/lib/discovery";
+import { createProspectFromResult, findExistingProspect, type SearchResult } from "@/lib/discovery";
+import { eligibleKnown } from "@/lib/discovery-queue";
 
 // Onglet « Rejetés » : les entreprises écartées par les filtres d'une découverte, avec le motif,
 // pour vérifier les filtres et repêcher une entreprise en un clic.
@@ -13,7 +14,7 @@ const STAGE_LABELS: Record<string, string> = {
   categorie_generique: "Catégorie générique non prouvée",
   mot_bloque: "Mot bloqué",
   nombre_avis: "Nombre d'avis",
-  verification_site: "Site sans rapport",
+  verification_site: "Vérification du site",
   nom_invalide: "Nom invalide",
 };
 
@@ -74,10 +75,15 @@ export async function POST(request: NextRequest) {
   const job = await prisma.discoveryJob.findUnique({ where: { id: rejection.jobId }, select: { id: true, batchId: true, campaignId: true } });
 
   try {
-    const saved = await createProspectFromResult(rejection.data as unknown as SearchResult, {
-      workspaceId: ctx.workspaceId,
-      batchId: job?.batchId,
-    });
+    const result = rejection.data as unknown as SearchResult;
+    // Déjà dans la liste (identifiant Google, nom + ville, téléphone ou site) : jamais de doublon
+    const existing = await findExistingProspect(ctx.workspaceId, result);
+    if (existing?.archived) {
+      return NextResponse.json({ error: "Cette entreprise est déjà dans ta liste, archivée." }, { status: 409 });
+    }
+    const saved = existing
+      ? { id: existing.id, created: false }
+      : await createProspectFromResult(result, { workspaceId: ctx.workspaceId, batchId: job?.batchId });
     if (!saved) {
       return NextResponse.json({ error: "Cette entreprise est déjà dans ta liste, archivée." }, { status: 409 });
     }
@@ -90,7 +96,9 @@ export async function POST(request: NextRequest) {
       });
       if (job.campaignId) {
         const campaign = await prisma.campaign.findFirst({ where: { id: job.campaignId, workspaceId: ctx.workspaceId }, select: { id: true } });
-        if (campaign) {
+        // Déjà connu : même règle que la découverte (jamais contacté, dans aucune autre campagne)
+        const allowed = campaign && (saved.created || (await eligibleKnown(ctx.workspaceId, campaign.id, [saved.id])).length === 1);
+        if (campaign && allowed) {
           const { count } = await prisma.campaignContact.createMany({ data: [{ campaignId: campaign.id, prospectId: saved.id }], skipDuplicates: true });
           addedToCampaign = count > 0;
         }

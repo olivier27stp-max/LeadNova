@@ -2,9 +2,21 @@
  * Faux client Prisma en mémoire pour les tests d'intégration (aucune base de données).
  * Couvre seulement ce que le code des réponses et de Slack utilise : where simples (égalité, in, notIn, lt, not,
  * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), deleteMany, contraintes uniques
- * (erreur P2002), valeurs par défaut du schéma. $executeRaw ne fait rien.
+ * (vraie erreur Prisma P2002, dont l'index partiel « un travail de découverte actif »), valeurs par défaut du schéma,
+ * pannes simulées (_failures). $executeRaw ne fait rien.
  */
+import { Prisma } from "../../src/generated/prisma/client";
+
 type Row = Record<string, unknown>;
+
+/** Même erreur que le vrai client (instanceof Prisma.PrismaClientKnownRequestError, code P2002). */
+export function uniqueError(fields: string[]) {
+  return new Prisma.PrismaClientKnownRequestError(`Unique constraint failed on the fields: (${fields.join(",")})`, {
+    code: "P2002",
+    clientVersion: "test",
+    meta: { target: fields },
+  });
+}
 
 const UNIQUES: Record<string, string[][]> = {
   slackNotification: [["workspaceId", "dedupeKey"]],
@@ -26,10 +38,12 @@ const DEFAULTS: Record<string, () => Row> = {
   slackNotification: () => ({ status: "PENDING", attempts: 0 }),
   enrichmentJobItem: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0) }),
   prospect: () => ({ status: "NEW", archivedAt: null }),
-  discoveryJob: () => ({ kind: "discover", status: "RUNNING", target: 0, foundCount: 0, newCount: 0, knownCount: 0, filteredOut: 0, usageCounted: false, error: null, lockedUntil: null, finishedAt: null }),
+  discoveryJob: () => ({ kind: "discover", status: "RUNNING", target: 0, foundCount: 0, newCount: 0, knownCount: 0, filteredOut: 0, usageCounted: false, cancelRequested: false, error: null, lockedUntil: null, finishedAt: null }),
   discoveryTask: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0), lockedUntil: null, raw: null, newCount: 0, config: null }),
   discoveryRejection: () => ({ rescuedAt: null, prospectId: null }),
 };
+
+const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
 
 const COMPOUND: Record<string, string[]> = {
   workspaceId_userId: ["workspaceId", "userId"],
@@ -78,9 +92,20 @@ export function createFakePrisma() {
   function checkUnique(model: string, row: Row, ignore?: Row) {
     for (const fields of UNIQUES[model] ?? []) {
       const clash = t(model).find((x) => x !== ignore && fields.every((f) => x[f] === row[f]));
-      if (clash) throw Object.assign(new Error(`Unique constraint failed on ${fields.join(",")}`), { code: "P2002" });
+      if (clash) throw uniqueError(fields);
+    }
+    // Index unique partiel : un seul travail de découverte actif par espace de travail
+    if (model === "discoveryJob" && ACTIVE_JOB.includes(row.status as string)) {
+      const clash = t(model).find((x) => x !== ignore && x.workspaceId === row.workspaceId && ACTIVE_JOB.includes(x.status as string));
+      if (clash) throw uniqueError(["workspaceId"]);
     }
   }
+
+  /** Panne simulée : `_failures["discoveryQuery.findMany"] = new Error(...)` fait échouer cet appel (jusqu'à suppression). */
+  const failures: Record<string, Error | undefined> = {};
+  // Sans « async » ajouté : même enchaînement de micro-tâches que sans le garde (les tests de concurrence en dépendent)
+  const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> =>
+    failures[key] ? Promise.reject(failures[key]) : fn(...a);
 
   function model(name: string) {
     const findMany = async (args: { where?: Row; orderBy?: Row; take?: number; select?: Row; include?: Row } = {}) => {
@@ -102,7 +127,7 @@ export function createFakePrisma() {
       }
       row.updatedAt = new Date();
     };
-    return {
+    const api = {
       findMany,
       count: async (args: { where?: Row } = {}) => t(name).filter((r) => match(name, r, args.where)).length,
       findFirst: async (args: { where?: Row; orderBy?: Row } = {}) => (await findMany(args))[0] ?? null,
@@ -161,17 +186,23 @@ export function createFakePrisma() {
         return { count };
       },
     };
+    for (const k of Object.keys(api) as (keyof typeof api)[]) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (api as any)[k] = guard(`${name}.${k}`, api[k] as (...a: unknown[]) => Promise<unknown>);
+    }
+    return api;
   }
 
   const client = new Proxy({} as Record<string, unknown>, {
     get(_target, prop: string) {
       if (prop === "_tables") return tables;
+      if (prop === "_failures") return failures;
       if (prop === "then") return undefined;
       if (prop === "$executeRaw") return async () => 0;
       return model(prop);
     },
   });
-  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]> };
+  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined> };
 }
 
 /** Installe le faux client : le proxy de src/lib/db.ts lit globalThis.prisma au premier accès. */
