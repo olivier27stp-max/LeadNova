@@ -599,4 +599,87 @@ test("reprise d'une ville : une entreprise retrouvée deux fois (même télépho
   }
 });
 
+test("crédits refusés pendant une vague : les recherches voisines finies (plus lentes) sont quand même mémorisées", async () => {
+  reset();
+  const maps = installFakeMaps(world, { respond: (q) => (q.startsWith("bardeaux") ? new Response("Payment required", { status: 402 }) : null) });
+  // Google répond plus lentement que le refus : les voisines de la vague finissent APRÈS l'arrêt
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("https://api.outscraper.cloud/") && !decodeURIComponent(url).includes("bardeaux")) await new Promise((r) => setTimeout(r, 30));
+    return inner(input, init);
+  }) as typeof fetch;
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    await runDiscoveryWorker();
+    const stats = tasks()[0].stats as { queries: { query: string; truncated?: boolean; pages: number; received: number }[] };
+    const remembered = (db._tables.discoveryQuery ?? []).map((m) => String(m.query));
+    assert.ok(remembered.length >= 2, `recherches de la vague du refus mémorisées (${remembered.join(" ; ")})`);
+    for (const q of stats.queries.filter((x) => x.truncated)) {
+      assert.ok(!remembered.includes(q.query), `${q.query} coupée : pas mémorisée`);
+    }
+    const short = stats.queries.find((q) => !q.query.startsWith("bardeaux") && q.received > 0 && q.received < 20);
+    if (short) assert.ok(!short.truncated && remembered.includes(short.query), "une recherche courte (finie) n'est pas « coupée »");
+  } finally {
+    globalThis.fetch = inner;
+    maps.restore();
+  }
+});
+
+test("cible atteinte pendant qu'une ville payée attend son nouvel essai : ville enregistrée, découverte « terminée » (pas « arrêtée »)", async () => {
+  reset({ cities: ["Drummondville", "Victoriaville"] });
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "all", target: 3, start: false });
+    const checkpoints: CitySearch[] = [];
+    await searchCity(cityCtx({ onCheckpoint: async (p) => { checkpoints.push(JSON.parse(JSON.stringify(p))); } }));
+    const paid = maps.calls.length;
+    const [t0, t1] = tasks();
+    Object.assign(t0, { status: "PENDING", attempts: 1, raw: checkpoints[1], availableAt: new Date(Date.now() + 30_000) });
+    Object.assign(t1, { status: "DONE", stats: { found: 5, created: 5 }, finishedAt: new Date() });
+    Object.assign(job(), { newCount: 5 });
+    await runDiscoveryWorker({ now: () => new Date(Date.now() + 31_000) });
+    assert.equal(maps.calls.length, paid, "aucune nouvelle recherche (cible atteinte)");
+    assert.equal(t0.status, "DONE");
+    assert.ok(prospects().length > 0, "résultats payés enregistrés");
+    assert.equal(job().status, "DONE");
+    assert.equal((job().result as { cancelled: boolean }).cancelled, false);
+  } finally {
+    maps.restore();
+  }
+});
+
+test("finalisation interrompue alors qu'une ville payée attend : la file reprend la ville au lieu de rester bloquée", async () => {
+  reset();
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    const raw = await searchCity(cityCtx());
+    const paid = maps.calls.length;
+    Object.assign(tasks()[0], { status: "PENDING", attempts: 1, raw, availableAt: new Date(0) });
+    Object.assign(job(), { status: "FINALIZING", lockedUntil: new Date(Date.now() - 1000) });
+    await runDiscoveryWorker();
+    assert.equal(maps.calls.length, paid);
+    assert.equal(tasks()[0].status, "DONE");
+    assert.ok(prospects().length > 0);
+    assert.equal(job().status, "DONE");
+  } finally {
+    maps.restore();
+  }
+});
+
+test("repêchage : % et _ dans un nom sont du texte, pas des jokers", async () => {
+  reset();
+  db._tables.prospect = [
+    { id: "p100", workspaceId: "ws", companyName: "Toitures 100 Pro", city: "Drummondville", archivedAt: null },
+    { id: "pxb", workspaceId: "ws", companyName: "AxB Toiture", city: "Drummondville", archivedAt: null },
+  ];
+  const pct = await findExistingProspect("ws", { companyName: "Toitures 100% Pro", city: "Drummondville", industry: "", source: "outscraper", placeId: "neuf1" });
+  assert.equal(pct, null);
+  const und = await findExistingProspect("ws", { companyName: "A_B Toiture", city: "Drummondville", industry: "", source: "outscraper", placeId: "neuf2" });
+  assert.equal(und, null);
+  const same = await findExistingProspect("ws", { companyName: "axb toiture", city: "DRUMMONDVILLE", industry: "", source: "outscraper" });
+  assert.equal(same?.id, "pxb");
+});
+
 run("Découverte — file persistante");

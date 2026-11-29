@@ -45,6 +45,20 @@ const DEFAULTS: Record<string, () => Row> = {
 
 const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
 
+/** Motif ILIKE de Postgres → expression régulière */
+function ilike(pattern: string): RegExp {
+  const esc = (ch: string) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let re = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\" && i + 1 < pattern.length) re += esc(pattern[++i]);
+    else if (ch === "%") re += ".*";
+    else if (ch === "_") re += ".";
+    else re += esc(ch);
+  }
+  return new RegExp(`^${re}$`, "is");
+}
+
 const COMPOUND: Record<string, string[]> = {
   workspaceId_userId: ["workspaceId", "userId"],
   workspaceId_email: ["workspaceId", "email"],
@@ -68,8 +82,9 @@ export function createFakePrisma() {
       if ("gte" in c && (v == null || !((v as Date) >= (c.gte as Date)))) return false;
       if ("lte" in c && (v == null || !((v as Date) <= (c.lte as Date)))) return false;
       if ("equals" in c) {
-        const ci = c.mode === "insensitive" && typeof v === "string" && typeof c.equals === "string";
-        if (ci ? (v as string).toLowerCase() !== (c.equals as string).toLowerCase() : (v ?? null) !== (c.equals === Prisma.DbNull ? null : c.equals ?? null)) return false;
+        // Comme Postgres : « equals » insensible à la casse = ILIKE (% et _ sont des jokers, \ échappe)
+        const ci = c.mode === "insensitive" && typeof c.equals === "string";
+        if (ci ? !(typeof v === "string" && ilike(c.equals as string).test(v)) : (v ?? null) !== (c.equals === Prisma.DbNull ? null : c.equals ?? null)) return false;
       }
       // Comme en SQL : « not » écarte aussi les NULL (sauf « not: DbNull », qui garde les valeurs non nulles)
       if ("not" in c) {

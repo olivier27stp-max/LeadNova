@@ -818,14 +818,22 @@ function findExisting(idx: ExistingIndex, r: SearchResult): Existing | null {
  * Un prospect actif passe avant un archivé.
  */
 export async function findExistingProspect(workspaceId: string, r: SearchResult): Promise<Existing | null> {
-  const or: Prisma.ProspectWhereInput[] = [{ companyName: { equals: r.companyName.trim(), mode: "insensitive" }, city: { equals: r.city || "", mode: "insensitive" } }];
+  // « equals » insensible à la casse = ILIKE en Postgres : % _ et \ échappés pour comparer le texte tel quel
+  const literal = (t: string) => t.replace(/[\\%_]/g, (c) => "\\" + c);
+  const city = (r.city || "").trim();
+  const or: Prisma.ProspectWhereInput[] = [{
+    companyName: { equals: literal(r.companyName.trim()), mode: "insensitive" },
+    ...(city ? { city: { equals: literal(city), mode: "insensitive" } } : { OR: [{ city: null }, { city: "" }] }),
+  }];
   if (r.placeId) or.unshift({ googlePlaceId: r.placeId });
   const rows = await prisma.prospect.findMany({
     where: { workspaceId, OR: or },
-    select: { id: true, archivedAt: true, importBatchId: true },
-    take: 5,
+    select: { id: true, archivedAt: true, importBatchId: true, googlePlaceId: true },
+    take: 20,
   });
-  const pick = rows.find((p) => !p.archivedAt) ?? rows[0];
+  const samePlace = rows.filter((p) => !!r.placeId && p.googlePlaceId === r.placeId);
+  // Un prospect actif (même fiche Google d'abord) : l'entreprise est déjà dans la liste ; sinon l'archivé (→ refus)
+  const pick = samePlace.find((p) => !p.archivedAt) ?? rows.find((p) => !p.archivedAt) ?? samePlace[0] ?? rows[0];
   return pick ? { id: pick.id, archived: !!pick.archivedAt, batchId: pick.importBatchId ?? null } : null;
 }
 
@@ -962,6 +970,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const fetchPage = async (q: PlannedQuery, page: SearchPage = {}): Promise<{ rs: SearchResult[]; cached: boolean } | null> => {
     const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
     if (hit) return { rs: hit.map((r) => ({ ...r })), cached: true };
+    if (stopAll || ctx.isCancelled()) { stopAll = true; return null; } // aucune recherche payée après « Arrêter »
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         return { rs: await untilCancelled(searchPlaces(q.query, q.locality, ctx.settings.region, page), ctx.isCancelled), cached: false };
@@ -999,6 +1008,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const exec = async (q: PlannedQuery): Promise<[number, number]> => {
     const stat: QueryStat = { query: q.query, kind: q.kind, locality: q.locality, received: 0, relevantNew: 0, pages: 0 };
     let freshForStop = 0;
+    let cut = false; // l'arrêt a coupé CETTE recherche (page refusée, ou page suivante voulue mais jamais demandée)
     const absorb = (page: SearchResult[], skip: number, cached: boolean): number => {
       let rel = 0;
       for (const r of page) {
@@ -1019,17 +1029,18 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
     };
     try {
       const first = await fetchPage(q);
-      if (!first) return [0, 0];
+      if (!first) { cut = true; return [0, 0]; } // fetchPage ne renvoie null qu'après un arrêt ou un refus
       const page1 = tag(first.rs, q);
       let lastRel = absorb(page1, 0, first.cached);
       let last = page1;
       // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
       // (la cible n'arrête PAS une recherche commencée : la mémoire la croirait finie et ses pages suivantes seraient perdues)
-      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll &&
+      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported &&
              last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
+        if (stopAll) { cut = true; break; } // elle voulait sa page suivante : pages manquantes
         const skip = stat.received;
         const next = await fetchPage(q, { limit: PAGE_SIZE, skip });
-        if (!next) break;
+        if (!next) { cut = true; break; }
         // Bail prolongé entre les pages (une page « en attente » peut prendre plusieurs minutes)
         await ctx.onPhase?.(`Recherches Google Maps… (${done}/${total})`);
         if (next.rs.length === 0) {
@@ -1047,10 +1058,11 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         lastRel = absorb(last, skip, next.cached);
       }
     } catch (error) {
+      if (stopAll) cut = true;
       stat.error = (error instanceof Error ? error.message : String(error)).slice(0, 300);
       console.error(`[discovery] recherche « ${q.query} » en échec :`, stat.error);
     } finally {
-      if (stopAll) stat.truncated = true;
+      if (cut) stat.truncated = true;
       done++;
       out.queries.push(stat);
       await ctx.onPhase?.(`Recherches Google Maps… (${done}/${total})`);
@@ -1081,9 +1093,13 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
 
   // Municipalités voisines : le terme le plus fort partout, le 2e seulement là où le 1er a rapporté
   const neighbours = toRun.filter((q) => q.kind === "neighbour");
-  const firstTerm = neighbours[0]?.term;
+  const firstTerm = planned.find((q) => q.kind === "neighbour")?.term;
   const firstPass = neighbours.filter((q) => q.term === firstTerm);
   const productive = new Set<string>();
+  // 1er terme déjà cherché (mémoire) : la municipalité est productive s'il avait rapporté au moins 2 entreprises
+  for (const q of planned) {
+    if (q.kind === "neighbour" && q.term === firstTerm && (ctx.memory?.recent.get(queryKey(q.query))?.length ?? 0) >= 2) productive.add(q.locality);
+  }
   let ranNeighbours = 0;
   for (let i = 0; i < firstPass.length && !stopAll; i += CONCURRENCY) {
     if (ctx.isCancelled()) { stopAll = true; break; }
