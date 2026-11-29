@@ -1,0 +1,406 @@
+{
+ "source": "Audit du 29 nov. 2026 : licences RBQ actives + Pages Jaunes / 411 / sites (couvreurs autour de Drummondville)",
+ "companies": [
+  {
+   "name": "Les Toitures Daniel Inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194782144"
+   ],
+   "site": "toituresdaniel.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Couvreur Toit-Bec (9139-1151 Québec Inc.)",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194742704",
+    "8198703101",
+    "8194700541"
+   ],
+   "site": "toitbec.ca",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Roland Bolduc inc. (Toitures Roland Bolduc)",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194776644",
+    "8198500079"
+   ],
+   "site": "rolandbolduc.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toiture Centre-du-Québec inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194799700"
+   ],
+   "site": "toiturecentreduquebec.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toiture Pro-Expert inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194616292"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Gouttières et Toitures PM Plus (9496-3063 Québec inc.)",
+   "municipality": "Drummondville",
+   "phones": [
+    "8193886993",
+    "8194732039"
+   ],
+   "site": "gouttiereettoiturespm.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toiture Drummond (9488-7502 Québec inc.) / Toitures Roger Lapointe inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "8198169020"
+   ],
+   "site": "toituredrummond.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Les Toitures Émeraude (9396-5135 Québec inc.)",
+   "municipality": "Drummondville",
+   "phones": [
+    "8193881179"
+   ],
+   "site": "lestoituresemeraude.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Métalliques C.P. inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "8198169325"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures S. St-Onge inc.",
+   "municipality": "Drummondville",
+   "phones": [
+    "5144643005"
+   ],
+   "site": "toituressstonge.ca",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Construction K Simard inc. (roofing-focused contractor)",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194735370"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toiture Tout Genre inc.",
+   "municipality": "Saint-Cyrille-de-Wendover (RBQ address) / Drummondville (directory listings)",
+   "phones": [
+    "4507791475"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Couvreur Réal Bergeron Inc.",
+   "municipality": "Saint-Cyrille-de-Wendover",
+   "phones": [
+    "8194745723"
+   ],
+   "site": "couvreurrealbergeron.ca",
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Les Couvreurs Caron et Bergeron Inc.",
+   "municipality": "Saint-Cyrille-de-Wendover",
+   "phones": [
+    "8194775167"
+   ],
+   "site": "lescouvreurscaronbergeron.com",
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Les Toitures Alexandre Cormier inc.",
+   "municipality": "Saint-Germain-de-Grantham",
+   "phones": [
+    "8193881313"
+   ],
+   "site": "toituresacormier.ca",
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Bernier (9274-9324 Québec inc.)",
+   "municipality": "Saint-Edmond-de-Grantham",
+   "phones": [
+    "8193867393",
+    "8198188827"
+   ],
+   "site": "toituresbernier.com",
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures M8 inc.",
+   "municipality": "Wickham",
+   "phones": [
+    "8198188399"
+   ],
+   "site": "toituresm8.com",
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Gabriel Lampron inc.",
+   "municipality": "Saint-Lucien",
+   "phones": [
+    "8198679609"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Beaucage & Dussault (Les Rénovations Beaucage & Dussault Inc.)",
+   "municipality": "Saint-Léonard-d'Aston (RBQ) / Saint-Cyrille-de-Wendover (directories)",
+   "phones": [
+    "8193889083",
+    "8197810190"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Couvreur Levasseur et Fils (9395-9633 Québec inc.)",
+   "municipality": "Saint-Léonard-d'Aston",
+   "phones": [
+    "8199900755"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Duratek Inc.",
+   "municipality": "Sainte-Hélène-de-Bagot",
+   "phones": [
+    "4507730762"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Couvreurs de Père en Fils Inc.",
+   "municipality": "Acton Vale",
+   "phones": [
+    "4507792852"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Ouellet de Père en Fille inc.",
+   "municipality": "Durham-Sud",
+   "phones": [
+    "4503784893"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toiture Jace inc.",
+   "municipality": "Upton",
+   "phones": [
+    "4507792859"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Les Entreprises Lapointe et Frères inc.",
+   "municipality": "Upton",
+   "phones": [
+    "8194716565"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Les Toitures TechniToit [UNCONFIRMED: no active RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194798296",
+    "8194797801"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Lacharité & Fils [UNCONFIRMED: no active RBQ licence found; same address as TechniToit]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194797786",
+    "8194791459"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Les Toitures Stéphane Bergeron Inc. [UNCONFIRMED: claimed RBQ 5609-6100-01 is not in the active list]",
+   "municipality": "Drummondville (Saint-Nicéphore sector)",
+   "phones": [
+    "8194797415",
+    "8193887526"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "SMG Toitures Inc [UNCONFIRMED: no RBQ licence; website domain dead]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8193149948",
+    "8193479948"
+   ],
+   "site": "smgtoitures.com",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Shooner [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8193133726"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Drummond Plus Inc [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194712220"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Teck [LIKELY INACTIVE: no RBQ licence; website hosting suspended]",
+   "municipality": "Drummondville (Saint-Nicéphore sector)",
+   "phones": [
+    "8194617941"
+   ],
+   "site": "toituresteck.ca",
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures P. Robitaille [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville (Saint-Nicéphore sector)",
+   "phones": [
+    "8193882395"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Couvreur Jacques Daneau Inc [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8194723457"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toiture à Rabais CDQ Inc. [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8198189527"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "AD Rénovation & Toitures [UNCONFIRMED: no RBQ licence found]",
+   "municipality": "Drummondville",
+   "phones": [
+    "8198163801"
+   ],
+   "site": null,
+   "inCity": true,
+   "within30km": true
+  },
+  {
+   "name": "Toitures Boudreau / Toiture Harricana [UNCONFIRMED: same address, no RBQ licence found]",
+   "municipality": "Saint-Cyrille-de-Wendover",
+   "phones": [
+    "8194790939",
+    "8193975917"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "Toiture JMC [UNCONFIRMED: no address, no RBQ]",
+   "municipality": "unknown (listed under Drummondville)",
+   "phones": [
+    "8195889505"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  },
+  {
+   "name": "toiture MS [UNCONFIRMED: no address, no RBQ]",
+   "municipality": "unknown (listed under Drummondville)",
+   "phones": [
+    "8193147179"
+   ],
+   "site": null,
+   "inCity": false,
+   "within30km": true
+  }
+ ]
+}

@@ -2,12 +2,12 @@ import { untilCancelled, CancelledError } from "./cancellable";
 import { prisma } from "./db";
 import { calculateLeadScore } from "./lead-scoring";
 import { Prisma } from "@/generated/prisma/client";
-import { getDiscoveryProgress, isCancelRequested, updateDiscoveryProgress } from "./discovery-progress";
 import { validateCompanyNames, localCleanCompanyName } from "./company-name-validation";
 import { checkRelevanceBatch } from "./relevance-check";
+import { municipalityPopulation, neighbourMunicipalities, targetCityFor } from "./geo-qc";
 
 // ─── Targeting settings loader ────────────────────────────
-interface TargetingSettings {
+export interface TargetingSettings {
   keywords: string[];
   blockedKeywords: string[];
   cities: string[];
@@ -19,6 +19,8 @@ interface TargetingSettings {
   companyAge?: string;
   /** Recherches Google Maps par ville (défaut 20) */
   maxQueriesPerCity?: number;
+  /** Ajouter les catégories Google du métier aux mots-clés (défaut oui) */
+  autoTerms?: boolean;
 }
 
 export const COMPANY_AGE_VALUES = ["lt3", "gte3", "lt5", "gte5", "gte10"] as const;
@@ -60,6 +62,7 @@ export async function loadTargetingSettings(workspaceId?: string | null): Promis
       maxReviews: typeof targeting.maxReviews === "number" ? targeting.maxReviews : undefined,
       companyAge: (COMPANY_AGE_VALUES as readonly string[]).includes(targeting.companyAge as string) ? (targeting.companyAge as string) : undefined,
       maxQueriesPerCity: clampQueriesPerCity(targeting.maxQueriesPerCity),
+      autoTerms: targeting.autoTerms !== false,
     };
   } catch {
     return empty;
@@ -76,43 +79,54 @@ function clampQueriesPerCity(value: unknown): number {
 
 /** Une recherche déjà faite depuis moins de REPEAT_DAYS jours n'est pas relancée (mêmes résultats, payés deux fois). */
 export const QUERY_REPEAT_DAYS = 30;
-function queryKey(query: string): string {
+export function queryKey(query: string): string {
   return foldText(query).replace(/\s+/g, " ").trim();
 }
 
-/** Recherches faites récemment dans CET espace (mémoire dans app_settings.data.discoveryQueryLog). */
-async function loadRecentQueries(workspaceId?: string | null): Promise<Set<string>> {
-  const recent = new Set<string>();
-  try {
-    const row = await prisma.appSettings.findFirst({ where: { workspaceId: workspaceId ?? null }, select: { data: true } });
-    const log = ((row?.data as Record<string, unknown> | null)?.discoveryQueryLog ?? {}) as Record<string, string>;
-    const cutoff = Date.now() - QUERY_REPEAT_DAYS * 86400000;
-    for (const [key, at] of Object.entries(log)) {
-      if (new Date(at).getTime() >= cutoff) recent.add(key);
-    }
-  } catch { /* sans mémoire : on cherche tout */ }
-  return recent;
+export interface QueryMemory {
+  /** Recherche faite il y a moins de 30 jours → prospects qu'elle avait apportés (réutilisés sans repayer) */
+  recent: Map<string, string[]>;
 }
 
-/** Ajoute des recherches à la mémoire (écriture atomique en SQL, sans écraser les autres réglages). */
-async function rememberQueries(workspaceId: string | null | undefined, queries: string[]) {
-  if (queries.length === 0) return;
-  const now = new Date().toISOString();
-  const entries: Record<string, string> = {};
-  for (const q of queries) entries[queryKey(q)] = now;
+/**
+ * Mémoire des recherches (table discovery_queries). Elle est écrite APRÈS l'enregistrement des résultats
+ * (rememberCityQueries) : une découverte arrêtée, plantée ou redéployée ne bloque plus aucune recherche.
+ */
+export async function loadQueryMemory(workspaceId: string, now: Date = new Date()): Promise<QueryMemory> {
+  const recent = new Map<string, string[]>();
   try {
-    await prisma.$executeRaw`
-      UPDATE "app_settings"
-      SET "data" = jsonb_set(COALESCE("data", '{}'::jsonb), '{discoveryQueryLog}',
-                   COALESCE("data"->'discoveryQueryLog', '{}'::jsonb) || ${JSON.stringify(entries)}::jsonb)
-      WHERE "workspaceId" IS NOT DISTINCT FROM ${workspaceId ?? null}::text`;
-  } catch (error) {
-    console.error("[discovery] mémoire des recherches non enregistrée:", error);
+    const rows = await prisma.discoveryQuery.findMany({
+      where: { workspaceId, lastRunAt: { gte: new Date(now.getTime() - QUERY_REPEAT_DAYS * 86400000) } },
+      select: { queryKey: true, prospectIds: true },
+    });
+    for (const r of rows) recent.set(r.queryKey, Array.isArray(r.prospectIds) ? (r.prospectIds as string[]) : []);
+  } catch { /* sans mémoire : on cherche tout */ }
+  return { recent };
+}
+
+/** Enregistre les recherches d'une ville une fois ses résultats enregistrés (avec ce qu'elles ont apporté). */
+export async function rememberCityQueries(workspaceId: string, city: string, perQuery: { query: string; received: number; keptIds: string[] }[], now: Date = new Date()) {
+  for (const q of perQuery) {
+    // Réponse vide : pas mémorisée (la prochaine découverte la retente)
+    if (q.received === 0) continue;
+    const key = queryKey(q.query);
+    const data = { query: q.query, city, lastRunAt: now, received: q.received, kept: q.keptIds.length, prospectIds: q.keptIds.slice(0, 300) };
+    try {
+      await prisma.discoveryQuery.upsert({
+        where: { workspaceId_queryKey: { workspaceId, queryKey: key } },
+        update: data,
+        create: { workspaceId, queryKey: key, ...data },
+      });
+    } catch (error) {
+      console.error("[discovery] mémoire de la recherche non enregistrée:", error instanceof Error ? error.message : error);
+    }
   }
 }
 
 /** Oublie les recherches faites (bouton « Refaire toutes les recherches »). */
 export async function clearQueryLog(workspaceId: string | null | undefined) {
+  if (workspaceId) await prisma.discoveryQuery.deleteMany({ where: { workspaceId } });
+  // Ancienne mémoire (app_settings.data.discoveryQueryLog), plus lue mais effacée aussi
   await prisma.$executeRaw`
     UPDATE "app_settings" SET "data" = COALESCE("data", '{}'::jsonb) - 'discoveryQueryLog'
     WHERE "workspaceId" IS NOT DISTINCT FROM ${workspaceId ?? null}::text`;
@@ -172,6 +186,9 @@ const INDUSTRY_EXCLUSIONS: Array<{ keywords: string[]; exclude: string[]; unless
     unless: ["lavage", "nettoyage", "laveur", "laveurs", "window cleaning", "window cleaner", "window washing"] },
 ];
 
+/** Mots trop génériques pour prouver un métier (« entrepreneur », « service »…), ignorés dans les filtres. */
+export const GENERIC_TRADE_WORDS = ["entrepreneur", "entrepreneurs", "entreprise", "entreprises", "service", "services", "contractor", "contractors", "company", "general", "generaux", "societe", "inc"];
+
 /** Check if a result is irrelevant based on the search keyword vs company name/category/website mismatch */
 export function isIrrelevantResult(companyName: string, searchKeyword: string, googleCategory?: string, website?: string, mainCategory?: string, targetKeywords: string[] = []): boolean {
   const nameLower = companyName.toLowerCase();
@@ -198,13 +215,14 @@ export function isIrrelevantResult(companyName: string, searchKeyword: string, g
   // If we have a Google category, check if it's completely unrelated to the search keyword.
   // Extract core service words from the keyword (remove city names and common words)
   if (catLower && catLower.length > 2) {
-    const STOP_WORDS = new Set(["de", "du", "des", "le", "la", "les", "et", "en", "à", "au", "aux", "un", "une", "près", "région", "the", "and", "in", "of", "for"]);
+    // Mots génériques des catégories ajoutées (« Entrepreneur en toiture ») : ils ne prouvent pas le métier
+    const STOP_WORDS = new Set(["de", "du", "des", "le", "la", "les", "et", "en", "à", "au", "aux", "un", "une", "près", "région", "the", "and", "in", "of", "for", ...GENERIC_TRADE_WORDS]);
     // Mots de la recherche ET de tous les mots-clés du Ciblage : un « Couvreur » trouvé par la
     // recherche « toit plat » est pertinent si « couvreur » fait partie des mots-clés. Sans accents.
     const kwWords = [kwLower, ...targetKeywords.map((k) => k.toLowerCase())]
       .flatMap((k) => k.split(/[\s,]+/))
-      .filter((w) => w.length > 2 && !STOP_WORDS.has(w))
-      .map(foldText);
+      .map(foldText)
+      .filter((w) => w.length > 2 && !STOP_WORDS.has(w) && !["pres", "region"].includes(w));
     const catF = foldText(catLower), nameF = foldText(nameLower), siteF = foldText(siteLower);
 
     // Check if at least one keyword word appears in the category, company name, or website
@@ -278,7 +296,7 @@ function normalizeCityName(city: string): string {
   return CITY_CANONICAL[lower] || city.trim();
 }
 
-interface SearchResult {
+export interface SearchResult {
   companyName: string;
   website?: string;
   address?: string;
@@ -290,25 +308,19 @@ interface SearchResult {
   reviewCount?: number;
   googleCategory?: string; // Google Maps business category (e.g. "Siding contractor")
   mainCategory?: string; // catégorie principale seulement (sans les sous-catégories)
+  placeId?: string; // identifiant Google Maps (dédoublonnage sûr)
+  searchCity?: string; // ville ciblée à laquelle l'entreprise est rattachée
   _searchQuery?: string; // internal: the query that found this result
+  _queries?: string[]; // toutes les recherches qui l'ont ramenée
+  _rank?: number; // position dans la recherche (1 = premier résultat)
 }
 
-interface DiscoveryDiagnostics {
-  queriesAttempted: number;
-  queriesWithResults: number;
-  queriesFailed: number;
-  /** Recherches sautées parce que déjà faites il y a moins de 30 jours */
-  queriesSkipped?: number;
-  errors: string[];
-  /** Résultats écartés à chaque étape (pour savoir où partent les résultats payés) */
-  drops?: Record<string, number>;
-}
-
-export interface DiscoveryOutcome {
-  found: number;
-  new: number;
-  skippedExisting: number;
-  diagnostics: DiscoveryDiagnostics;
+/** Clé ou crédits Outscraper refusés : toute la découverte s'arrête proprement (inutile de payer chaque ville pour une erreur). */
+export class DiscoveryQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DiscoveryQuotaError";
+  }
 }
 
 // ─── Google Places API (New) ────────────
@@ -375,8 +387,6 @@ const SEARCH_RADIUS_METERS = 30000; // 30km — covers surrounding towns
 /** Résultats demandés à Outscraper par recherche (chacun est facturé). Au-delà de 20, surtout des
  *  entreprises loin de la ville ou hors sujet. */
 const OUTSCRAPER_RESULTS_PER_QUERY = 20;
-/** Sous ce nombre d'entreprises nouvelles par recherche, les mots-clés suivants de la ville sont sautés. */
-const MIN_NEW_COMPANIES_PER_QUERY = 3;
 const MAX_PLACES_PAGES = 3; // 3 × 20 = 60 résultats max par requête (limite de Google)
 
 /** Ajoute « , Québec » (région CA) sauf si la requête nomme déjà Québec / QC — sinon « Saint-Georges » ou « Alma » peut tomber hors province. */
@@ -385,25 +395,27 @@ function withProvince(query: string, region: string): string {
   return `${query}, Québec`;
 }
 
-async function searchPlaces(query: string, city: string, region = "CA"): Promise<SearchResult[]> {
+export interface SearchPage { limit?: number; skip?: number }
+
+async function searchPlaces(query: string, city: string, region = "CA", page: SearchPage = {}): Promise<SearchResult[]> {
   const outscrapeKey = process.env.OUTSCRAPER_API_KEY;
   const placesKey = process.env.GOOGLE_PLACES_API_KEY;
   const lang = region === "CA" ? "fr" : "en";
 
   // Outscraper d'abord. 0 résultat = 0 résultat. En cas d'erreur, Google Places seulement si sa clé existe ;
-  // sinon on relance la vraie erreur d'Outscraper (403/429 = crédits épuisés → la recherche s'arrête).
+  // sinon on relance la vraie erreur d'Outscraper (clé ou crédits refusés → toute la découverte s'arrête).
   if (outscrapeKey) {
     try {
-      return await searchViaOutscraper(query, city, outscrapeKey, region, lang);
+      return await searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
     } catch (err) {
-      if (!placesKey) throw err;
+      if (!placesKey || (page.skip ?? 0) > 0) throw err;
       console.error(`[discovery] Outscraper error, falling back to Google Places:`, err);
     }
   }
   if (placesKey) {
     return searchViaGooglePlaces(query, city, placesKey, lang, region);
   }
-  throw new Error("OUTSCRAPER_API_KEY or GOOGLE_PLACES_API_KEY not configured");
+  throw new DiscoveryQuotaError("Aucune clé de recherche configurée (OUTSCRAPER_API_KEY ou GOOGLE_PLACES_API_KEY).");
 }
 
 // ─── Outscraper implementation ──────────────
@@ -425,20 +437,24 @@ interface OutscraperResult {
   subtypes?: string;
   state?: string;
   postal_code?: string;
+  place_id?: string;
+  google_id?: string;
 }
 
-async function searchViaOutscraper(query: string, city: string, apiKey: string, region = "CA", lang = "fr"): Promise<SearchResult[]> {
+async function searchViaOutscraper(query: string, city: string, apiKey: string, region = "CA", lang = "fr", page: SearchPage = {}): Promise<SearchResult[]> {
   // Avoid duplicating city if query already contains it
   const cityLower = city.toLowerCase();
   const queryHasCity = query.toLowerCase().includes(cityLower);
   const searchQuery = queryHasCity ? withProvince(query, region) : withProvince(`${query}, ${city}`, region);
   const params = new URLSearchParams({
     query: searchQuery,
-    limit: String(OUTSCRAPER_RESULTS_PER_QUERY),
+    limit: String(page.limit ?? OUTSCRAPER_RESULTS_PER_QUERY),
     async: "false",
     language: lang,
     region,
   });
+  // Page suivante (résultats 21 à 40…) : Outscraper saute les N premiers (multiple de 20)
+  if (page.skip) params.set("skipPlaces", String(page.skip));
 
   const res = await fetch(`https://api.outscraper.cloud/google-maps-search?${params}`, {
     method: "GET",
@@ -447,18 +463,21 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
   });
 
   if (!res.ok) {
-    const text = await res.text();
+    const text = (await res.text()).slice(0, 200);
+    if (res.status === 401 || res.status === 403) throw new DiscoveryQuotaError(`Clé Outscraper refusée (${res.status}). Vérifie OUTSCRAPER_API_KEY sur Railway.`);
+    if (res.status === 402) throw new DiscoveryQuotaError("Crédits Outscraper épuisés (402). Ajoute des crédits sur outscraper.com puis relance la découverte.");
     throw new Error(`Outscraper API error: ${res.status} - ${text}`);
   }
 
   const data = await res.json();
-  console.log(`[outscraper] Query: "${searchQuery}" — Response keys: ${Object.keys(data || {}).join(", ")}, data type: ${typeof data?.data}, data[0] type: ${typeof data?.data?.[0]}, length: ${Array.isArray(data?.data?.[0]) ? data.data[0].length : (Array.isArray(data?.data) ? data.data.length : "N/A")}`);
   // Outscraper returns { data: [[...results]] } for search-v3
-  const results: OutscraperResult[] = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : []);
+  const results: OutscraperResult[] | null = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : null);
+  // Réponse 200 sans liste : une erreur, pas « 0 résultat » (sinon la recherche serait crue faite)
+  if (!results) throw new Error(`Réponse Outscraper sans données (clés : ${Object.keys(data || {}).join(", ") || "aucune"})`);
 
   return results
     .filter((r) => r.name)
-    .map((r) => {
+    .map((r, i) => {
       let website = r.website || r.site || undefined;
       if (website && !/^https?:\/\//i.test(website)) {
         website = "https://" + website;
@@ -476,6 +495,8 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
         reviewCount: r.reviews,
         googleCategory: [r.type, r.category, r.subtypes].filter(Boolean).join(", ") || undefined,
         mainCategory: r.type || r.category || undefined,
+        placeId: r.place_id || r.google_id || undefined,
+        _rank: (page.skip ?? 0) + i + 1,
       };
     });
 }
@@ -568,566 +589,647 @@ export function websiteKey(url?: string | null): string | null {
   return host;
 }
 
-export async function discoverProspects(
-  city: string,
-  industry?: string,
-  maxNew = Number.POSITIVE_INFINITY,
-  batchId?: string,
-  workspaceId?: string | null
-): Promise<DiscoveryOutcome> {
-  const normalizedCity = normalizeCityName(city);
-  const settings = await loadTargetingSettings(workspaceId);
 
-  // Build queries from user settings
-  const isOutscraper = !!process.env.OUTSCRAPER_API_KEY;
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// Découverte d'UNE ville, en deux temps :
+//   1) searchCity   : recherches Google Maps (payées) → résultats bruts, gardés par la file de travail
+//                     (une reprise après redémarrage ne repaie rien) ;
+//   2) processCity  : dédoublonnage, filtres (chaque rejet gardé avec son motif), enregistrement.
+// La file de travail persistante (src/lib/discovery-queue.ts) enchaîne les villes et survit aux déploiements.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-  const queries: string[] = [];
-  const addedQueries = new Set<string>();
-  function addQuery(q: string) {
-    const key = q.toLowerCase().trim();
-    if (!addedQueries.has(key)) {
-      addedQueries.add(key);
-      queries.push(q);
-    }
-  }
-  for (const sq of settings.searchQueries) {
-    addQuery(sq.replace(/\{city\}/gi, city));
-  }
-  for (const kw of settings.keywords) {
-    addQuery(`${kw} ${city}`);
-    // Only add FR variations for Google Places (fast API). Outscraper is slow per query.
+/** Réglages de la recherche. Le mode économique est le défaut ; LEGACY_PLAN reproduit l'ancien comportement (banc d'essai « avant »). */
+export interface SearchPlan {
+  /** Catégories Google ajoutées aux mots-clés (calculées au lancement, cf. discovery-terms.ts) */
+  autoTerms: boolean;
+  /** Municipalités voisines des villes de moins de NEIGHBOUR_MAX_POP habitants */
+  neighbours: boolean;
+  /** Pages suivantes (21–60) seulement quand la page 1 est pleine et surtout faite d'entreprises nouvelles et pertinentes */
+  adaptiveDepth: boolean;
+  /** Catégorie Google générique (« Entrepreneur général ») gardée si le nom ou le site prouve le métier */
+  genericFallback: boolean;
+  /** legacy : < 3 entreprises jamais vues par recherche (avant filtres) ; relevant : entreprises nouvelles ET pertinentes */
+  earlyStop: "legacy" | "relevant";
+}
+export const ECONOMIC_PLAN: SearchPlan = { autoTerms: true, neighbours: true, adaptiveDepth: true, genericFallback: true, earlyStop: "relevant" };
+export const LEGACY_PLAN: SearchPlan = { autoTerms: false, neighbours: false, adaptiveDepth: false, genericFallback: false, earlyStop: "legacy" };
+
+/** Mode économique : voisines seulement autour des villes moyennes (les grandes sont entourées de villes déjà ciblées). */
+export const NEIGHBOUR_MAX_POP = 150_000;
+const NEIGHBOURS_MAX = 6;
+const NEIGHBOUR_RADIUS_KM = 25;
+/** Recherches par municipalité voisine : les 2 termes les plus forts ; le 2e seulement si le 1er a rapporté */
+const NEIGHBOUR_TERMS = 2;
+const PAGE_SIZE = 20;
+const MAX_DEPTH = 60;
+const DEEPEN_MIN_RATIO = 0.6;
+const CONCURRENCY = 4;
+/** L'API ignore « skipPlaces » (même page renvoyée) : plus de pages suivantes pour ce serveur */
+let skipUnsupported = false;
+
+export interface PlannedQuery {
+  query: string;
+  kind: "main" | "neighbour";
+  locality: string;
+  term: string;
+}
+
+/** Recherches d'une ville : modèles du Ciblage, puis chaque terme × ville, puis les voisines (2 meilleurs termes). */
+export function buildCityQueries(city: string, settings: TargetingSettings, terms: string[], plan: SearchPlan, targetCities: string[], isOutscraper = true): PlannedQuery[] {
+  const seen = new Set<string>();
+  const main: PlannedQuery[] = [];
+  const add = (list: PlannedQuery[], q: PlannedQuery) => {
+    const k = queryKey(q.query);
+    if (seen.has(k)) return;
+    seen.add(k);
+    list.push(q);
+  };
+  for (const sq of settings.searchQueries) add(main, { query: sq.replace(/\{city\}/gi, city), kind: "main", locality: city, term: sq });
+  for (const t of terms) {
+    add(main, { query: `${t} ${city}`, kind: "main", locality: city, term: t });
+    // Variantes seulement pour Google Places (Outscraper facture chaque résultat)
     if (!isOutscraper) {
-      addQuery(`${kw} près de ${city}`);
-      addQuery(`${kw} région de ${city}`);
+      add(main, { query: `${t} près de ${city}`, kind: "main", locality: city, term: t });
+      add(main, { query: `${t} région de ${city}`, kind: "main", locality: city, term: t });
     }
   }
-
-  if (queries.length === 0) {
-    return { found: 0, new: 0, skippedExisting: 0, diagnostics: { queriesAttempted: 0, queriesWithResults: 0, queriesFailed: 0, queriesSkipped: 0, errors: ["Aucun mot-clé ou requête configuré dans Ciblage"] } };
+  const out = main.slice(0, settings.maxQueriesPerCity ?? DEFAULT_QUERIES_PER_CITY);
+  if (!plan.neighbours || terms.length === 0 || municipalityPopulation(city) >= NEIGHBOUR_MAX_POP) return out;
+  const neighbours = neighbourMunicipalities(city, { radiusKm: NEIGHBOUR_RADIUS_KM, max: NEIGHBOURS_MAX, minPop: 1000, exclude: targetCities });
+  for (const t of terms.slice(0, NEIGHBOUR_TERMS)) {
+    for (const n of neighbours) add(out, { query: `${t} ${n.name}`, kind: "neighbour", locality: n.name, term: t });
   }
+  return out;
+}
 
-  // Ne pas tourner en rond : une recherche faite depuis moins de 30 jours redonne les mêmes
-  // entreprises (déjà dans la liste) et coûte quand même. On la saute.
-  const recentQueries = await loadRecentQueries(workspaceId);
-  const freshQueries = queries.filter((q) => !recentQueries.has(queryKey(q)));
-  const queriesSkipped = queries.length - freshQueries.length;
-  // Limite par ville (Paramètres → Ciblage → recherches par ville)
-  const effectiveQueries = freshQueries.slice(0, settings.maxQueriesPerCity ?? DEFAULT_QUERIES_PER_CITY);
+export interface CityContext {
+  workspaceId: string;
+  city: string;
+  settings: TargetingSettings;
+  /** Termes de recherche (catégories ajoutées + mots-clés), cf. expandSearchTerms */
+  terms: string[];
+  /** Toutes les villes ciblées de la découverte (rattachement des localités, voisines exclues) */
+  targetCities: string[];
+  plan: SearchPlan;
+  industry?: string;
+  isCancelled: () => boolean;
+  onPhase?: (phase: string) => Promise<void> | void;
+  /** Mémoire des recherches ; absente = tout chercher (banc d'essai) */
+  memory?: QueryMemory;
+  /** Banc d'essai : mesurer comme si la liste était vide (les prospects déjà connus comptent comme trouvés) */
+  ignoreExisting?: boolean;
+  /** Banc d'essai : pages Google Maps déjà reçues (même recherche = mêmes résultats, sans repayer) */
+  pageCache?: Map<string, SearchResult[]>;
+}
 
-  if (effectiveQueries.length === 0) {
-    return { found: 0, new: 0, skippedExisting: 0, diagnostics: { queriesAttempted: 0, queriesWithResults: 0, queriesFailed: 0, queriesSkipped, errors: [] } };
-  }
+export interface QueryStat {
+  query: string;
+  kind: string;
+  locality: string;
+  received: number;
+  relevantNew: number;
+  pages: number;
+  error?: string;
+}
 
-  const blockedKeywords = settings.blockedKeywords;
+export interface CitySearch {
+  results: SearchResult[];
+  queries: QueryStat[];
+  /** Recherches faites il y a moins de 30 jours : sautées, leurs prospects sont réutilisés */
+  skipped: { query: string; prospectIds: string[] }[];
+  /** Résultats facturés par Outscraper */
+  records: number;
+  /** Recherches non lancées : la ville ne donnait plus rien de nouveau */
+  avoided: number;
+  /** Clé ou crédits refusés : toute la découverte doit s'arrêter */
+  quotaError?: string;
+  /** Page reçue → positions [début, fin) dans results (banc d'essai : réutilisée par la mesure « avant ») */
+  pages?: Record<string, [number, number]>;
+}
 
-  // ─── Pre-load existing prospects to skip duplicates (saves API tokens + AI calls) ───
-  // Seulement CET espace de travail (aucun lien entre les comptes)
-  const existingWhere: Record<string, unknown> = { archivedAt: null, workspaceId: workspaceId ?? null };
-  const existingProspects = await prisma.prospect.findMany({
-    where: existingWhere,
-    select: { companyName: true, city: true, phone: true, website: true },
+const pageKey = (query: string, skip = 0) => `${queryKey(query)}#${skip}`;
+
+/** Pages déjà reçues d'une recherche de ville, réutilisables par une autre mesure de la même ville. */
+export function buildPageCache(search: CitySearch): Map<string, SearchResult[]> {
+  const cache = new Map<string, SearchResult[]>();
+  for (const [key, [start, end]] of Object.entries(search.pages ?? {})) cache.set(key, search.results.slice(start, end));
+  return cache;
+}
+
+type ExistingIndex = {
+  byPlace: Map<string, { id: string; archived: boolean }>;
+  byName: Map<string, { id: string; archived: boolean }>;
+  byPhone: Map<string, { id: string; archived: boolean }>;
+  bySite: Map<string, { id: string; archived: boolean }>;
+};
+
+const nameCityKey = (name: string, city: string) => `${name.toLowerCase().trim()}|${(city || "").toLowerCase().trim()}`;
+const phoneKey = (phone?: string | null) => {
+  const d = (phone || "").replace(/\D/g, "");
+  return d.length >= 7 ? d : null;
+};
+
+async function loadExisting(workspaceId: string, ignore = false): Promise<ExistingIndex> {
+  if (ignore) return { byPlace: new Map(), byName: new Map(), byPhone: new Map(), bySite: new Map() };
+  const rows = await prisma.prospect.findMany({
+    where: { workspaceId },
+    select: { id: true, companyName: true, city: true, phone: true, website: true, googlePlaceId: true, archivedAt: true },
   });
-  // Même site web = même entreprise (ex. une succursale inscrite dans une autre ville)
-  const existingSites = new Set(
-    existingProspects.map((p) => websiteKey(p.website)).filter((k): k is string => !!k)
-  );
-  const existingNames = new Set(
-    existingProspects.map((p) => `${p.companyName.toLowerCase().trim()}|${(p.city || "").toLowerCase().trim()}`)
-  );
-  const existingPhones = new Set(
-    existingProspects
-      .filter((p) => p.phone)
-      .map((p) => p.phone!.replace(/\D/g, ""))
-      .filter((p) => p.length >= 7)
-  );
+  const idx: ExistingIndex = { byPlace: new Map(), byName: new Map(), byPhone: new Map(), bySite: new Map() };
+  // Les prospects actifs passent devant les archivés (même entreprise inscrite deux fois)
+  for (const p of [...rows].sort((a, b) => (a.archivedAt ? 1 : 0) - (b.archivedAt ? 1 : 0)).reverse()) {
+    const v = { id: p.id, archived: !!p.archivedAt };
+    if (p.googlePlaceId) idx.byPlace.set(p.googlePlaceId, v);
+    idx.byName.set(nameCityKey(p.companyName, p.city || ""), v);
+    const ph = phoneKey(p.phone);
+    if (ph) idx.byPhone.set(ph, v);
+    const site = websiteKey(p.website);
+    if (site) idx.bySite.set(site, v);
+  }
+  return idx;
+}
 
-  const allResults: SearchResult[] = [];
-  const errors: string[] = [];
-  let queriesWithResults = 0;
-  let queriesRun = 0;
+function findExisting(idx: ExistingIndex, r: SearchResult): { id: string; archived: boolean } | null {
+  if (r.placeId && idx.byPlace.has(r.placeId)) return idx.byPlace.get(r.placeId)!;
+  const byName = idx.byName.get(nameCityKey(r.companyName, r.city));
+  if (byName) return byName;
+  const ph = phoneKey(r.phone);
+  if (ph && idx.byPhone.has(ph)) return idx.byPhone.get(ph)!;
+  const site = websiteKey(r.website);
+  if (site && idx.bySite.has(site)) return idx.bySite.get(site)!;
+  return null;
+}
 
-  // Plusieurs recherches en même temps (appels HTTP seulement, aucune requête DB ici)
-  const CONCURRENCY = isOutscraper ? 4 : 1;
-  const succeededQueries: string[] = [];
-  let stopAll = false;
-  let done = 0;
+// ─── Pertinence (partagée par l'arrêt anticipé et les filtres) ───
 
-  // Entreprise jamais vue (ni dans la liste, ni plus tôt dans cette découverte) ?
-  // Sert à arrêter les recherches d'une ville quand les mots-clés suivants ne ramènent plus
-  // que les mêmes entreprises : chaque résultat est facturé, même en double.
-  const runNames = new Set<string>();
-  const runPhones = new Set<string>();
-  const runSites = new Set<string>();
-  const isFreshCompany = (r: SearchResult): boolean => {
+// Synonymes de catégories Google, comparés SANS accents (avant : « rénovation », « gouttière »… ne correspondaient jamais)
+const CATEGORY_SYNONYMS: string[][] = [
+  ["cleaning", "clean", "wash", "janitorial", "maid", "housekeep", "custodial", "sanitation", "nettoyage", "menage"],
+  ["washing", "wash", "clean", "pressure", "power", "lavage"],
+  ["pressure", "power wash", "pressure wash", "exterior clean", "pression"],
+  ["window", "glass", "vitre", "fenetre"],
+  ["gutter", "eavestrough", "gouttiere", "downspout"],
+  ["fence", "fencing", "cloture", "gate"],
+  ["roof", "roofing", "couvreur", "shingle", "toit", "toiture", "bardeau", "membrane", "elastomere", "ferblant"],
+  ["paving", "paver", "asphalt", "concrete", "driveway", "pave", "pavage"],
+  ["siding", "revetement", "exterior", "cladding"],
+  ["renovation", "remodel", "contractor", "construction"],
+  ["demolition", "demo", "deconstruction", "excavat"],
+  ["detailing", "detail", "auto detail", "car detail", "esthetique"],
+  ["landscaping", "landscape", "lawn", "garden", "yard", "paysag"],
+  ["painting", "painter", "paint", "peintur", "peintre"],
+  ["plumbing", "plumber", "plomb"],
+  ["electrical", "electrician", "electric"],
+  ["hvac", "heating", "cooling", "air condition", "climatisation", "chauffage", "thermopompe"],
+  ["immobilier", "property", "real estate", "gestion", "locati", "rental", "apartment", "building management"],
+];
+
+/** Catégories (principales, exactes) qui ne disent pas le métier : un couvreur peut être inscrit « Entrepreneur général ». */
+const GENERIC_CATEGORIES = new Set([
+  "entrepreneur general", "entrepreneur en construction", "entreprise de construction", "entrepreneur en renovation",
+  "entreprise de renovation", "service de renovation", "renovation", "construction", "entrepreneur", "entreprise",
+  "general contractor", "contractor", "construction company", "remodeler", "handyman", "homme a tout faire",
+]);
+
+/** Mots qui prouvent le métier : termes + mots-clés + modèles de recherche, sans mots génériques ni noms de villes. */
+export function tradeWords(ctx: Pick<CityContext, "terms" | "settings" | "targetCities">): string[] {
+  const stop = new Set(["de", "du", "des", "le", "la", "les", "et", "en", "au", "aux", "un", "une", "pres", "region", "the", "and", "in", "of", "for", "near", "city", ...GENERIC_TRADE_WORDS]);
+  for (const c of ctx.targetCities) for (const w of foldText(c).split(/[\s,'-]+/)) stop.add(w);
+  const words = [...ctx.terms, ...ctx.settings.keywords, ...ctx.settings.searchQueries.map((q) => q.replace(/\{city\}/gi, ""))]
+    .flatMap((t) => foldText(t).split(/[\s,'’/-]+/))
+    .filter((w) => w.length > 2 && !stop.has(w));
+  return [...new Set(words)];
+}
+
+function categoryMatches(r: SearchResult, words: string[]): boolean {
+  if (!r.googleCategory) return true;
+  const cat = foldText(r.googleCategory);
+  if (words.some((w) => cat.includes(w))) return true;
+  return CATEGORY_SYNONYMS.some((group) => words.some((w) => group.some((s) => w.includes(s) || s.includes(w))) && group.some((s) => cat.includes(s)));
+}
+
+function isGenericCategory(r: SearchResult): boolean {
+  const main = foldText(r.mainCategory || (r.googleCategory || "").split(",")[0] || "").replace(/\s+/g, " ").trim();
+  return GENERIC_CATEGORIES.has(main);
+}
+
+function nameProvesTrade(r: SearchResult, words: string[]): boolean {
+  const name = foldText(r.companyName);
+  const site = (websiteKey(r.website) || "").replace(/[^a-z0-9]/g, "");
+  return words.some((w) => w.length > 3 && (name.includes(w) || site.includes(w)));
+}
+
+type Verdict = { keep: true; needsSiteProof?: boolean } | { keep: false; stage: string; reason: string };
+
+/** Filtres rapides (sans visite du site) : industrie, catégorie Google, mots bloqués. */
+function quickVerdict(r: SearchResult, ctx: CityContext, words: string[]): Verdict {
+  const keywords = [...ctx.settings.keywords, ...ctx.terms];
+  const queries = r._queries?.length ? r._queries : [r._searchQuery || ""];
+  // Non pertinent seulement si TOUTES les recherches qui l'ont ramené le disent (plus de dépendance à l'ordre d'arrivée)
+  if (queries.every((q) => isIrrelevantResult(r.companyName, q, r.googleCategory, r.website, r.mainCategory, keywords))) {
+    return { keep: false, stage: "industrie", reason: `Autre industrie (catégorie « ${r.mainCategory || r.googleCategory || "?"} »)` };
+  }
+  if (!categoryMatches(r, words)) {
+    if (ctx.plan.genericFallback && isGenericCategory(r)) {
+      if (nameProvesTrade(r, words)) return { keep: true };
+      if (r.website) return { keep: true, needsSiteProof: true };
+      return { keep: false, stage: "categorie_generique", reason: `Catégorie générique « ${r.mainCategory || r.googleCategory} », rien dans le nom ne prouve le métier` };
+    }
+    return { keep: false, stage: "categorie_google", reason: `Catégorie Google « ${r.googleCategory} » sans rapport avec le Ciblage` };
+  }
+  const blocked = ctx.settings.blockedKeywords.find((bk) => containsWholePhrase([r.companyName, r.mainCategory].filter(Boolean).join(" "), bk));
+  if (blocked) return { keep: false, stage: "mot_bloque", reason: `Mot bloqué « ${blocked} »` };
+  return { keep: true };
+}
+
+// ─── 1) Recherches Google Maps ───
+
+export async function searchCity(ctx: CityContext): Promise<CitySearch> {
+  const isOutscraper = !!process.env.OUTSCRAPER_API_KEY;
+  const normalizedCity = normalizeCityName(ctx.city);
+  const planned = buildCityQueries(ctx.city, ctx.settings, ctx.terms, ctx.plan, ctx.targetCities, isOutscraper);
+  const skipped: CitySearch["skipped"] = [];
+  const toRun: PlannedQuery[] = [];
+  for (const q of planned) {
+    const recent = ctx.memory?.recent.get(queryKey(q.query));
+    if (recent) skipped.push({ query: q.query, prospectIds: recent });
+    else toRun.push(q);
+  }
+  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: 0, pages: {} };
+  if (toRun.length === 0) return out;
+
+  const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
+  const words = tradeWords(ctx);
+  const run = { names: new Set<string>(), phones: new Set<string>(), sites: new Set<string>(), places: new Set<string>() };
+  // Entreprise jamais vue (ni dans la liste, ni plus tôt dans cette ville) ? Marque aussi qu'elle est vue.
+  const isFresh = (r: SearchResult): boolean => {
     const name = r.companyName.toLowerCase().trim();
-    const nameKey = `${name}|${normalizeCityName(r.city || city).toLowerCase().trim()}`;
-    const phone = (r.phone || "").replace(/\D/g, "");
+    const ph = phoneKey(r.phone);
     const site = websiteKey(r.website);
     const known =
-      runNames.has(name) ||
-      existingNames.has(nameKey) ||
-      (phone.length >= 7 && (runPhones.has(phone) || existingPhones.has(phone))) ||
-      (!!site && (runSites.has(site) || existingSites.has(site)));
-    runNames.add(name);
-    if (phone.length >= 7) runPhones.add(phone);
-    if (site) runSites.add(site);
+      (!!r.placeId && run.places.has(r.placeId)) || run.names.has(name) || (!!ph && run.phones.has(ph)) || (!!site && run.sites.has(site)) ||
+      !!findExisting(existing, r);
+    if (r.placeId) run.places.add(r.placeId);
+    run.names.add(name);
+    if (ph) run.phones.add(ph);
+    if (site) run.sites.add(site);
     return !known;
   };
+  let stopAll = false;
+  let done = 0;
+  const total = toRun.length;
 
-  /** Lance une recherche ; renvoie [résultats reçus, entreprises nouvelles]. */
-  const runQuery = async (query: string): Promise<[number, number]> => {
-    queriesRun++;
-    try {
-      const results = await untilCancelled(searchPlaces(query, city, settings.region), () => isCancelRequested(workspaceId));
-      succeededQueries.push(query);
-      if (results.length > 0) queriesWithResults++;
-      const mapped = results.map((r) => ({
-        ...r,
-        // Garder la ville réelle donnée par Outscraper (ex. une ville voisine) au lieu de la ville cherchée
-        city: r.city ? normalizeCityName(r.city) : normalizedCity,
-        industry: industry || r.industry,
-        _searchQuery: query,
-      }));
-      allResults.push(...mapped);
-      return [mapped.length, mapped.filter(isFreshCompany).length];
-    } catch (error) {
-      if (error instanceof CancelledError) { stopAll = true; return [0, 0]; }
-      const message = error instanceof Error ? error.message : "Unknown error";
-      errors.push(`${query}: ${message}`);
-      console.error(`Discovery error for query "${query}":`, error);
-      if (message.includes("402") || message.includes("403") || message.includes("429")) stopAll = true;
-      return [0, 0];
-    } finally {
-      done++;
-      updateDiscoveryProgress(workspaceId, { filterPhase: `Recherches Google Maps... (${done}/${effectiveQueries.length})` });
+  const fetchPage = async (q: PlannedQuery, page: SearchPage = {}): Promise<{ rs: SearchResult[]; cached: boolean } | null> => {
+    const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
+    if (hit) return { rs: hit.map((r) => ({ ...r })), cached: true };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return { rs: await untilCancelled(searchPlaces(q.query, q.locality, ctx.settings.region, page), ctx.isCancelled), cached: false };
+      } catch (error) {
+        if (error instanceof CancelledError) { stopAll = true; return null; }
+        if (error instanceof DiscoveryQuotaError) { out.quotaError = error.message; stopAll = true; return null; }
+        const message = error instanceof Error ? error.message : String(error);
+        // Erreur passagère (délai, 429, 5xx) : un nouvel essai après une courte pause
+        if (attempt === 1 && /429|5\d\d|timeout|aborted|fetch failed|ECONN|sans données/i.test(message)) {
+          await new Promise((r) => setTimeout(r, 3000));
+          continue;
+        }
+        if (/429/.test(message)) { out.quotaError = "Outscraper refuse les recherches (429 : limite atteinte). Réessaie plus tard."; stopAll = true; }
+        throw error;
+      }
     }
+    return null;
   };
 
-  // La première recherche (premier mot-clé du Ciblage) part seule, puis les suivantes par vagues.
-  // Une vague qui reçoit des résultats mais presque rien de nouveau = ville épuisée → on arrête.
-  let nextIndex = 0;
-  let queriesAvoided = 0;
-  while (!stopAll && nextIndex < effectiveQueries.length) {
-    if (isCancelRequested(workspaceId)) break;
-    if (isOutscraper && allResults.length >= maxNew * 2) break;
-    const wave = effectiveQueries.slice(nextIndex, nextIndex + (nextIndex === 0 ? 1 : CONCURRENCY));
-    nextIndex += wave.length;
-    const counts = await Promise.all(wave.map(runQuery));
-    const received = counts.reduce((sum, [n]) => sum + n, 0);
-    const fresh = counts.reduce((sum, [, f]) => sum + f, 0);
-    if (received > 0 && fresh < MIN_NEW_COMPANIES_PER_QUERY * wave.length && nextIndex < effectiveQueries.length) {
-      queriesAvoided = effectiveQueries.length - nextIndex;
-      console.log(`[discovery] ${city} : ${fresh} entreprise(s) nouvelle(s) sur ${received} résultats → ${queriesAvoided} recherche(s) évitée(s)`);
+  const tag = (rs: SearchResult[], q: PlannedQuery): SearchResult[] =>
+    rs.map((r) => {
+      const city = r.city ? normalizeCityName(r.city) : q.kind === "main" ? normalizedCity : q.locality;
+      return {
+        ...r,
+        city,
+        searchCity: targetCityFor(city, ctx.targetCities, ctx.city) ?? undefined,
+        industry: ctx.industry || r.industry,
+        _searchQuery: q.query,
+        _queries: [q.query],
+      };
+    });
+
+  /** Lance une recherche (+ pages suivantes si rentables) ; renvoie [reçus, nouveaux selon la règle d'arrêt]. */
+  const exec = async (q: PlannedQuery): Promise<[number, number]> => {
+    const stat: QueryStat = { query: q.query, kind: q.kind, locality: q.locality, received: 0, relevantNew: 0, pages: 0 };
+    let freshForStop = 0;
+    const absorb = (page: SearchResult[], skip: number, cached: boolean): number => {
+      let rel = 0;
+      for (const r of page) {
+        const fresh = isFresh(r);
+        const relevant = fresh && quickVerdict(r, ctx, words).keep;
+        if (relevant) rel++;
+        if (ctx.plan.earlyStop === "legacy" ? fresh : relevant) freshForStop++;
+      }
+      stat.received += page.length;
+      stat.relevantNew += rel;
+      stat.pages++;
+      if (!cached) out.records += page.length;
+      out.pages![pageKey(q.query, skip)] = [out.results.length, out.results.length + page.length];
+      out.results.push(...page);
+      return rel;
+    };
+    try {
+      const first = await fetchPage(q);
+      if (!first) return [0, 0];
+      const page1 = tag(first.rs, q);
+      let lastRel = absorb(page1, 0, first.cached);
+      let last = page1;
+      // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
+      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll &&
+             last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
+        const skip = stat.received;
+        const next = await fetchPage(q, { limit: PAGE_SIZE, skip });
+        if (!next || next.rs.length === 0) break;
+        if ((next.rs[0].placeId && next.rs[0].placeId === page1[0]?.placeId) || next.rs[0].companyName === page1[0]?.companyName) {
+          skipUnsupported = true; // l'API a renvoyé la même page : on ne repaiera plus de pages suivantes
+          console.warn("[discovery] skipPlaces ignoré par Outscraper : pages suivantes désactivées");
+          if (!next.cached) out.records += next.rs.length;
+          break;
+        }
+        last = tag(next.rs, q);
+        lastRel = absorb(last, skip, next.cached);
+      }
+    } catch (error) {
+      stat.error = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      console.error(`[discovery] recherche « ${q.query} » en échec :`, stat.error);
+    } finally {
+      done++;
+      out.queries.push(stat);
+      await ctx.onPhase?.(`Recherches Google Maps… (${done}/${total})`);
+    }
+    return [stat.received, freshForStop];
+  };
+
+  // Ville : la recherche la plus forte part seule, puis les suivantes par vagues ; on arrête quand une vague n'apporte plus rien
+  const main = toRun.filter((q) => q.kind === "main");
+  let next = 0;
+  while (!stopAll && next < main.length) {
+    if (ctx.isCancelled()) { stopAll = true; break; }
+    const wave = main.slice(next, next + (next === 0 ? 1 : isOutscraper ? CONCURRENCY : 1));
+    next += wave.length;
+    const counts = await Promise.all(wave.map(exec));
+    const received = counts.reduce((s, [n]) => s + n, 0);
+    const fresh = counts.reduce((s, [, f]) => s + f, 0);
+    const exhausted = ctx.plan.earlyStop === "legacy"
+      ? received > 0 && fresh < 3 * wave.length
+      : received > 0 && (wave.length === 1 ? fresh === 0 : fresh < 2 * wave.length);
+    if (exhausted && next < main.length) {
+      out.avoided += main.length - next;
       break;
     }
   }
-  // Seules les recherches réussies vont dans la mémoire (une erreur sera retentée la prochaine fois)
-  await rememberQueries(workspaceId, succeededQueries);
 
-  const queryErrorCount = errors.length; // les erreurs d'insertion ajoutées plus bas ne sont pas des requêtes échouées
-
-  // Deduplicate by company name (case-insensitive)
-  const seen = new Set<string>();
-  const unique = allResults.filter((r) => {
-    const key = r.companyName.toLowerCase().trim();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  // Filter out prospects that already exist in the database
-  const afterExisting = unique.filter((r) => {
-    const nameKey = `${r.companyName.toLowerCase().trim()}|${(r.city || "").toLowerCase().trim()}`;
-    if (existingNames.has(nameKey)) return false;
-    if (r.phone) {
-      const phoneKey = r.phone.replace(/\D/g, "");
-      if (phoneKey.length >= 7 && existingPhones.has(phoneKey)) return false;
-    }
-    const site = websiteKey(r.website);
-    if (site && existingSites.has(site)) return false;
-    return true;
-  });
-
-  // Doublons à l'intérieur de ce lot : même téléphone ou même site web → garder le premier
-  const seenPhonesBatch = new Set<string>();
-  const seenSitesBatch = new Set<string>();
-  const afterExistingDeduped = afterExisting.filter((r) => {
-    const phoneKey = (r.phone || "").replace(/\D/g, "");
-    const site = websiteKey(r.website);
-    if (phoneKey.length >= 7 && seenPhonesBatch.has(phoneKey)) return false;
-    if (site && seenSitesBatch.has(site)) return false;
-    if (phoneKey.length >= 7) seenPhonesBatch.add(phoneKey);
-    if (site) seenSitesBatch.add(site);
-    return true;
-  });
-
-  // ─── Filtering pipeline with real-time progress ───
-  let totalFilteredOut = 0;
-
-  // Filter out irrelevant results (wrong industry despite matching keyword)
-  updateDiscoveryProgress(workspaceId, { filterPhase: "Filtrage par industrie..." });
-  const afterRelevance = afterExistingDeduped.filter((r) => {
-    if (!r._searchQuery) return true;
-    const irrelevant = isIrrelevantResult(r.companyName, r._searchQuery, r.googleCategory, r.website, r.mainCategory, settings.keywords);
-    if (irrelevant) {
-      totalFilteredOut++;
-      updateDiscoveryProgress(workspaceId, { filteredOut: totalFilteredOut });
-    }
-    return !irrelevant;
-  });
-
-  // ─── Strict Google category filter (Outscraper gives precise categories) ───
-  // If we have a Google category, verify it's actually related to the search query.
-  // Extract core English service words from the search keyword and check against category.
-  const afterCategoryFilter = afterRelevance.filter((r) => {
-    if (!r.googleCategory) return true; // No category data — keep and let other filters handle it
-
-    const catLower = foldText(r.googleCategory);
-    // La recherche qui a trouvé l'entreprise + tous les mots-clés du Ciblage (sans accents)
-    const queryLower = foldText([r._searchQuery || "", ...settings.keywords].join(", "));
-
-    // Extract the core service keyword (strip city, region words, FR filler)
-    const SERVICE_STOP_WORDS = new Set([
-      "de", "du", "des", "le", "la", "les", "et", "en", "à", "au", "aux", "un", "une",
-      "près", "region", "région", "the", "and", "in", "of", "for", "near",
-      // City names shouldn't be used for matching
-      ...(foldText(r.city || "").split(/[\s,]+/)),
-    ]);
-    const queryWords = queryLower.split(/[\s,]+/).filter(w => w.length > 2 && !SERVICE_STOP_WORDS.has(w));
-
-    if (queryWords.length === 0) return true;
-
-    // Check if at least ONE significant query word appears in the category/subtypes
-    const hasMatch = queryWords.some(w => catLower.includes(w));
-
-    if (hasMatch) return true;
-
-    // No direct word match — check synonyms / related terms
-    const CATEGORY_SYNONYMS: Record<string, string[]> = {
-      "cleaning": ["clean", "wash", "janitorial", "maid", "housekeep", "custodial", "sanitation"],
-      "washing": ["wash", "clean", "pressure", "power"],
-      "pressure": ["power wash", "pressure wash", "exterior clean"],
-      "window": ["glass", "vitre", "fenêtre"],
-      "gutter": ["eavestrough", "gouttière", "downspout"],
-      "fence": ["fencing", "clôture", "gate"],
-      "roof": ["roofing", "couvreur", "shingle", "toit", "toiture", "bardeau", "membrane", "elastomere", "ferblant"],
-      "paving": ["paver", "asphalt", "concrete", "driveway", "pavé"],
-      "siding": ["revêtement", "exterior", "cladding"],
-      "renovation": ["remodel", "contractor", "construction", "rénovation"],
-      "demolition": ["demo", "déconstruction", "excavat"],
-      "detailing": ["detail", "auto detail", "car detail"],
-      "landscaping": ["landscape", "lawn", "garden", "yard", "paysag"],
-      "painting": ["painter", "paint", "peintur"],
-      "plumbing": ["plumber", "plomb"],
-      "electrical": ["electrician", "électric"],
-      "hvac": ["heating", "cooling", "air condition", "climatisation", "chauffage"],
-      "immobilier": ["property", "real estate", "gestion", "locati", "rental", "apartment", "building management"],
-    };
-
-    // For each query word, check if any synonym matches the category
-    // Tous les groupes de synonymes liés au mot (avant : on s'arrêtait au premier groupe trouvé)
-    const hasSynonymMatch = queryWords.some(w =>
-      Object.values(CATEGORY_SYNONYMS).some((synonyms) =>
-        synonyms.some(s => w.includes(s) || s.includes(w)) && synonyms.some(s => catLower.includes(s))
-      )
-    );
-
-    if (hasSynonymMatch) return true;
-
-    // Category is completely unrelated to the search query
-    totalFilteredOut++;
-    updateDiscoveryProgress(workspaceId, { filteredOut: totalFilteredOut, filterPhase: "Filtrage par catégorie Google..." });
-    console.log(`[discovery] Category filter: "${r.companyName}" excluded — category "${r.googleCategory}" doesn't match query "${r._searchQuery}"`);
-    return false;
-  });
-
-  // Filter out prospects matching blocked keywords
-  const afterBlocked = blockedKeywords.length > 0
-    ? afterCategoryFilter.filter((r) => {
-        const textToCheck = [r.companyName, r.mainCategory].filter(Boolean).join(" ");
-        const blocked = matchesBlockedKeyword(textToCheck, blockedKeywords);
-        if (blocked) {
-          totalFilteredOut++;
-          updateDiscoveryProgress(workspaceId, { filteredOut: totalFilteredOut });
-        }
-        return !blocked;
-      })
-    : afterCategoryFilter;
-
-  // Filter by review count (from targeting settings)
-  const { minReviews, maxReviews } = settings;
-  const filtered = (minReviews != null || maxReviews != null)
-    ? afterBlocked.filter((r) => {
-        // If place has no review data, skip it only when a min is set
-        if (r.reviewCount == null) return minReviews == null;
-        if (minReviews != null && r.reviewCount < minReviews) return false;
-        if (maxReviews != null && r.reviewCount > maxReviews) return false;
-        return true;
-      })
-    : afterBlocked;
-
-  // ─── Relevance check (scrape website + smart local logic with user keywords) ───
-  // Uses the user's positive keywords + blocked keywords to determine relevance
-  const relevanceConfig = {
-    positiveKeywords: settings.keywords,
-    blockedKeywords: settings.blockedKeywords,
-  };
-  const withWebsite = filtered.filter((r) => r.website && r._searchQuery);
-  const withoutWebsite = filtered.filter((r) => !r.website || !r._searchQuery);
-
-  updateDiscoveryProgress(workspaceId, { filterPhase: "Vérification des sites web..." });
-  let afterAIRelevance = [...withoutWebsite];
-  if (withWebsite.length > 0 && !isCancelRequested(workspaceId)) {
-    const RELEVANCE_BATCH_SIZE = 10;
-    for (let i = 0; i < withWebsite.length; i += RELEVANCE_BATCH_SIZE) {
-      if (isCancelRequested(workspaceId)) break;
-      updateDiscoveryProgress(workspaceId, { filterPhase: `Vérification des sites web... (${i + 1}/${withWebsite.length})` });
-      const batch = withWebsite.slice(i, i + RELEVANCE_BATCH_SIZE);
-      try {
-        const results = await untilCancelled(checkRelevanceBatch(
-          batch.map((r) => ({
-            companyName: r.companyName,
-            website: r.website,
-            googleCategory: r.googleCategory,
-            searchKeyword: r._searchQuery!,
-          })),
-          relevanceConfig
-        ), () => isCancelRequested(workspaceId));
-        for (let j = 0; j < batch.length; j++) {
-          if (results[j]?.relevant !== false) {
-            afterAIRelevance.push(batch[j]);
-          } else {
-            totalFilteredOut++;
-            updateDiscoveryProgress(workspaceId, { filteredOut: totalFilteredOut });
-            console.log(`[discovery] AI filtered: "${batch[j].companyName}" — ${results[j]?.reason}`);
-          }
-        }
-      } catch (error) {
-        if (error instanceof CancelledError) break;
-        console.error("[discovery] AI relevance check failed, keeping all:", error);
-        afterAIRelevance.push(...batch);
-      }
-    }
-    console.log(`[discovery] AI relevance: ${afterAIRelevance.length} kept / ${filtered.length} total (${filtered.length - afterAIRelevance.length} filtered)`);
-  } else {
-    afterAIRelevance = filtered;
+  // Municipalités voisines : le terme le plus fort partout, le 2e seulement là où le 1er a rapporté
+  const neighbours = toRun.filter((q) => q.kind === "neighbour");
+  const firstTerm = neighbours[0]?.term;
+  const firstPass = neighbours.filter((q) => q.term === firstTerm);
+  const productive = new Set<string>();
+  for (let i = 0; i < firstPass.length && !stopAll; i += CONCURRENCY) {
+    if (ctx.isCancelled()) { stopAll = true; break; }
+    const wave = firstPass.slice(i, i + CONCURRENCY);
+    const counts = await Promise.all(wave.map(exec));
+    wave.forEach((q, j) => { if (counts[j][1] >= 2) productive.add(q.locality); });
   }
-
-  // ─── Company name validation (Layer 1 local + Layer 2 AI) ───
-  updateDiscoveryProgress(workspaceId, { filterPhase: "Validation des noms..." });
-  const AI_SKIP_REVIEW_THRESHOLD = 25; // Skip AI validation if prospect has 25+ Google reviews
-
-  // First pass: local rules to reject obvious garbage and clean names
-  const localChecked = afterAIRelevance.map((result) => {
-    const local = localCleanCompanyName(result.companyName);
-    // #4: Auto-validate if 25+ reviews — clearly a real business, no AI needed
-    if (result.reviewCount != null && result.reviewCount >= AI_SKIP_REVIEW_THRESHOLD) {
-      return { result, local: { ...local, isValid: true, confidence: 1.0, needsReview: false, reason: `Auto-validé (${result.reviewCount} avis Google)` } };
-    }
-    return { result, local };
-  });
-
-  // Remove locally-rejected entries (invalid with no review needed)
-  const afterLocalFilter = localChecked.filter(({ local }) => local.isValid || local.needsReview);
-
-  // #1: Load AI validation cache from DB to avoid re-validating known names
-  const aiCache = new Map<string, { isValid: boolean; cleanName: string; confidence: number; needsReview: boolean }>();
-  try {
-    const cacheRows = await prisma.prospect.findMany({
-      where: { companyNameConfidence: { not: null }, ...(workspaceId ? { workspaceId } : {}) },
-      select: { companyName: true, rawCompanyName: true, companyNameConfidence: true, companyNameNeedsReview: true },
-      distinct: ["companyName"],
-    });
-    for (const row of cacheRows) {
-      const key = (row.rawCompanyName || row.companyName).toLowerCase().trim();
-      aiCache.set(key, {
-        isValid: true,
-        cleanName: row.companyName,
-        confidence: row.companyNameConfidence ?? 0.5,
-        needsReview: row.companyNameNeedsReview,
-      });
-    }
-  } catch {
-    // Non-critical — proceed without cache
+  const secondPass = neighbours.filter((q) => q.term !== firstTerm && productive.has(q.locality));
+  out.avoided += neighbours.length - firstPass.length - secondPass.length;
+  for (let i = 0; i < secondPass.length && !stopAll; i += CONCURRENCY) {
+    if (ctx.isCancelled()) { stopAll = true; break; }
+    await Promise.all(secondPass.slice(i, i + CONCURRENCY).map(exec));
   }
-
-  // Collect entries that need AI validation (skip cached + high-review + high-confidence)
-  const needsAIValidation: typeof afterLocalFilter = [];
-  for (const entry of afterLocalFilter) {
-    if (entry.local.confidence >= 0.85 && !entry.local.needsReview) continue; // Already confident
-    // Check cache
-    const cacheKey = entry.result.companyName.toLowerCase().trim();
-    const cached = aiCache.get(cacheKey);
-    if (cached) {
-      entry.local = { ...entry.local, ...cached, reason: "Validé (cache)" };
-      continue;
-    }
-    needsAIValidation.push(entry);
-  }
-
-  // Batch AI validation only for entries that truly need it
-  const aiTokensSaved = afterLocalFilter.length - needsAIValidation.length;
-  if (needsAIValidation.length > 0) {
-    try {
-      const aiInputs = needsAIValidation.map(({ result }) => ({
-        rawName: result.companyName,
-        website: result.website,
-        city: result.city,
-        industry: result.industry,
-      }));
-      const aiResults = await validateCompanyNames(aiInputs);
-
-      // Merge AI results back into the local results
-      for (let i = 0; i < needsAIValidation.length; i++) {
-        if (aiResults[i]) {
-          needsAIValidation[i].local = aiResults[i];
-        }
-      }
-    } catch (error) {
-      console.error("[discovery] AI company name validation failed, using local results:", error);
-    }
-  }
-  console.log(`[discovery] AI validation: ${needsAIValidation.length} called, ${aiTokensSaved} skipped (cache/reviews/confidence)`);
-
-  updateDiscoveryProgress(workspaceId, { filterPhase: "Sauvegarde des prospects..." });
-  let newCount = 0;
-  let processedCount = 0; // total processed (new + existing) — used to enforce target limit
-  let invalidByAi = 0;
-
-  for (const { result, local } of afterLocalFilter) {
-    if (processedCount >= maxNew || isCancelRequested(workspaceId)) break;
-
-    // Skip entries marked invalid by AI
-    if (!local.isValid && !local.needsReview) { invalidByAi++; continue; }
-
-    const finalName = local.cleanName || result.companyName;
-
-    try {
-      const score = calculateLeadScore(result);
-
-      await prisma.prospect.create({
-        data: {
-          companyName: finalName,
-          rawCompanyName: result.companyName !== finalName ? result.companyName : null,
-          companyNameConfidence: local.confidence,
-          companyNameNeedsReview: local.needsReview,
-          website: result.website,
-          address: result.address,
-          phone: result.phone,
-          googleMapsUrl: result.googleMapsUrl,
-          city: result.city,
-          industry: result.industry,
-          source: result.source,
-          leadScore: score,
-          importBatchId: batchId,
-          workspaceId: workspaceId ?? null,
-          reviewCount: result.reviewCount ?? null,
-        },
-      });
-      newCount++;
-      processedCount++;
-      // Compteur en temps réel : +1 dès qu'un prospect est enregistré (pas seulement à la fin de la ville)
-      const live = getDiscoveryProgress(workspaceId);
-      if (live?.status === "running") updateDiscoveryProgress(workspaceId, { newCount: live.newCount + 1 });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2002"
-      ) {
-        // Prospect already exists — update its batchId so it gets added to campaign
-        // (seulement s'il appartient à cet espace et n'est pas archivé : la contrainte unique est globale)
-        if (batchId) {
-          try {
-            await prisma.prospect.updateMany({
-              where: { companyName: finalName, city: result.city, workspaceId: workspaceId ?? null, archivedAt: null },
-              data: { importBatchId: batchId },
-            });
-          } catch {
-            // Non-critical
-          }
-        }
-        processedCount++;
-        continue;
-      }
-      // Une erreur sur un prospect ne doit pas annuler toute la recherche
-      const message = error instanceof Error ? error.message : "Erreur inconnue";
-      console.error(`[discovery] Insert failed for "${finalName}" (${result.city}):`, error);
-      errors.push(`${finalName}: ${message}`);
-    }
-  }
-
-  const skippedExisting = unique.length - afterExistingDeduped.length;
-  if (skippedExisting > 0) {
-    console.log(`[discovery] Skipped ${skippedExisting} already-existing prospects (saved API tokens)`);
-  }
-
-  const drops: Record<string, number> = {
-    doublons_recherches: allResults.length - unique.length,
-    deja_dans_liste: unique.length - afterExisting.length,
-    meme_tel_ou_site: afterExisting.length - afterExistingDeduped.length,
-    industrie: afterExistingDeduped.length - afterRelevance.length,
-    categorie_google: afterRelevance.length - afterCategoryFilter.length,
-    mots_bloques: afterCategoryFilter.length - afterBlocked.length,
-    nombre_avis: afterBlocked.length - filtered.length,
-    verification_site: filtered.length - afterAIRelevance.length,
-    nom_invalide: afterAIRelevance.length - afterLocalFilter.length + invalidByAi,
-    objectif_atteint: Math.max(0, afterLocalFilter.length - processedCount - invalidByAi),
-    // Pas des résultats : recherches non lancées parce que la ville ne donnait plus rien de nouveau
-    recherches_evitees: queriesAvoided,
-  };
-  console.log(`[discovery] ${city} — écartés par étape:`, JSON.stringify(drops));
-
-  return {
-    found: unique.length,
-    new: newCount,
-    skippedExisting,
-    diagnostics: {
-      queriesAttempted: queriesRun,
-      queriesWithResults,
-      queriesFailed: queryErrorCount,
-      queriesSkipped,
-      errors,
-      drops,
-    },
-  };
+  return out;
 }
 
-export async function discoverAllCities(
-  cities: string[],
-  maxNew = Number.POSITIVE_INFINITY,
-  workspaceId?: string | null
-): Promise<{
-  total: number;
-  new: number;
-  diagnostics: DiscoveryDiagnostics;
-}> {
-  let total = 0;
-  let totalNew = 0;
-  let queriesAttempted = 0;
-  let queriesWithResults = 0;
-  let queriesFailed = 0;
-  const errors: string[] = [];
+// ─── 2) Filtres et enregistrement ───
 
-  for (const city of cities) {
-    if (totalNew >= maxNew) break;
+export interface KeptSummary {
+  name: string;
+  phone?: string;
+  city: string;
+  /** Ville ciblée de rattachement (Saint-Nicéphore → Drummondville) */
+  searchCity?: string;
+  website?: string;
+  placeId?: string;
+  prospectId?: string;
+  known: boolean;
+}
 
-    const result = await discoverProspects(city, undefined, maxNew - totalNew, undefined, workspaceId);
-    total += result.found;
-    totalNew += result.new;
-    queriesAttempted += result.diagnostics.queriesAttempted;
-    queriesWithResults += result.diagnostics.queriesWithResults;
-    queriesFailed += result.diagnostics.queriesFailed;
-    errors.push(...result.diagnostics.errors);
+export interface Rejection {
+  companyName: string;
+  city: string;
+  stage: string;
+  reason: string;
+  data: SearchResult;
+}
+
+export interface CityOutcome {
+  /** Entreprises uniques reçues */
+  found: number;
+  created: string[];
+  /** Déjà dans la liste (non archivées) et pertinentes pour ce métier */
+  known: string[];
+  /** Apportées par des recherches récentes, sautées sans repayer */
+  reused: string[];
+  kept: KeptSummary[];
+  rejections: Rejection[];
+  drops: Record<string, number>;
+  perQuery: { query: string; received: number; keptIds: string[] }[];
+  cancelled: boolean;
+  errors: string[];
+}
+
+/** Crée le prospect d'un résultat Google Maps. Renvoie son id, ou celui du prospect existant (même nom + ville). */
+export async function createProspectFromResult(
+  result: SearchResult,
+  o: { workspaceId: string; batchId?: string; name?: string; confidence?: number; needsReview?: boolean }
+): Promise<{ id: string; created: boolean } | null> {
+  const finalName = o.name || result.companyName;
+  try {
+    const p = await prisma.prospect.create({
+      data: {
+        companyName: finalName,
+        rawCompanyName: result.companyName !== finalName ? result.companyName : null,
+        companyNameConfidence: o.confidence ?? null,
+        companyNameNeedsReview: o.needsReview ?? false,
+        website: result.website,
+        address: result.address,
+        phone: result.phone,
+        googleMapsUrl: result.googleMapsUrl,
+        city: result.city,
+        searchCity: result.searchCity ?? null,
+        googlePlaceId: result.placeId ?? null,
+        industry: result.industry,
+        source: result.source,
+        leadScore: calculateLeadScore(result),
+        importBatchId: o.batchId ?? null,
+        workspaceId: o.workspaceId,
+        reviewCount: result.reviewCount ?? null,
+      },
+      select: { id: true },
+    });
+    return { id: p.id, created: true };
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      const existing = await prisma.prospect.findFirst({
+        where: { workspaceId: o.workspaceId, companyName: finalName, city: result.city, archivedAt: null },
+        select: { id: true },
+      });
+      return existing ? { id: existing.id, created: false } : null;
+    }
+    throw error;
+  }
+}
+
+export async function processCity(ctx: CityContext, search: CitySearch, opts: { batchId?: string; dryRun?: boolean } = {}): Promise<CityOutcome> {
+  const words = tradeWords(ctx);
+  const out: CityOutcome = { found: 0, created: [], known: [], reused: [], kept: [], rejections: [], drops: {}, perQuery: [], cancelled: false, errors: [] };
+  const drop = (stage: string) => { out.drops[stage] = (out.drops[stage] ?? 0) + 1; };
+  const reject = (r: SearchResult, stage: string, reason: string) => {
+    drop(stage);
+    out.rejections.push({ companyName: r.companyName, city: r.city, stage, reason, data: r });
+  };
+  out.reused = [...new Set(search.skipped.flatMap((s) => s.prospectIds))];
+  for (const e of search.queries) if (e.error) out.errors.push(`${e.query}: ${e.error}`);
+
+  // Dédoublonnage : même identifiant Google, sinon même nom dans la même ville ; on garde toutes les recherches qui l'ont trouvé
+  const uniq = new Map<string, SearchResult>();
+  for (const r of search.results) {
+    const key = r.placeId ? `p:${r.placeId}` : `n:${nameCityKey(r.companyName, r.city)}`;
+    const prev = uniq.get(key) ?? (r.placeId ? undefined : [...uniq.values()].find((u) => !u.placeId && nameCityKey(u.companyName, u.city) === nameCityKey(r.companyName, r.city)));
+    if (prev) {
+      prev._queries = [...new Set([...(prev._queries ?? []), ...(r._queries ?? [])])];
+      if ((r._rank ?? 99) < (prev._rank ?? 99)) prev._rank = r._rank;
+    } else uniq.set(key, { ...r, _queries: [...(r._queries ?? [])] });
+  }
+  const unique = [...uniq.values()];
+  out.found = unique.length;
+  out.drops.doublons_recherches = search.results.length - unique.length;
+
+  await ctx.onPhase?.("Filtrage des résultats…");
+  const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
+  const keptResults: { r: SearchResult; prospectId: string }[] = [];
+  const fresh: { r: SearchResult; needsSiteProof?: boolean }[] = [];
+  const seenPhones = new Set<string>();
+  const seenSites = new Set<string>();
+  for (const r of unique) {
+    const ex = findExisting(existing, r);
+    if (ex) {
+      if (ex.archived) { drop("archive"); continue; }
+      // Déjà connu : gardé pour la campagne s'il est pertinent pour CE métier (filtres rapides)
+      if (quickVerdict(r, ctx, words).keep) {
+        out.known.push(ex.id);
+        keptResults.push({ r, prospectId: ex.id });
+        out.kept.push({ name: r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, prospectId: ex.id, known: true });
+      } else drop("connu_hors_metier");
+      continue;
+    }
+    const ph = phoneKey(r.phone);
+    const site = websiteKey(r.website);
+    if ((ph && seenPhones.has(ph)) || (site && seenSites.has(site))) { drop("meme_tel_ou_site"); continue; }
+    if (ph) seenPhones.add(ph);
+    if (site) seenSites.add(site);
+    const v = quickVerdict(r, ctx, words);
+    if (!v.keep) { reject(r, v.stage, v.reason); continue; }
+    fresh.push({ r, needsSiteProof: v.needsSiteProof });
   }
 
-  return {
-    total,
-    new: totalNew,
-    diagnostics: {
-      queriesAttempted,
-      queriesWithResults,
-      queriesFailed,
-      errors,
-    },
-  };
+  // Nombre d'avis (Ciblage)
+  const { minReviews, maxReviews } = ctx.settings;
+  const afterReviews = fresh.filter(({ r }) => {
+    if (minReviews == null && maxReviews == null) return true;
+    const ok = r.reviewCount == null ? minReviews == null : !((minReviews != null && r.reviewCount < minReviews) || (maxReviews != null && r.reviewCount > maxReviews));
+    if (!ok) reject(r, "nombre_avis", `${r.reviewCount ?? "?"} avis (Ciblage : ${minReviews ?? 0}–${maxReviews ?? "∞"})`);
+    return ok;
+  });
+
+  // Visite du site (gratuit) : le métier doit apparaître sur le site ou dans le nom
+  const tradeQuery = words.join(" ");
+  const withSite = afterReviews.filter(({ r }) => r.website);
+  const checked: { r: SearchResult }[] = afterReviews.filter(({ r }) => !r.website);
+  for (let i = 0; i < withSite.length && !ctx.isCancelled(); i += 10) {
+    await ctx.onPhase?.(`Vérification des sites web… (${i + 1}/${withSite.length})`);
+    const batch = withSite.slice(i, i + 10);
+    try {
+      const res = await untilCancelled(checkRelevanceBatch(
+        batch.map(({ r, needsSiteProof }) => ({
+          companyName: r.companyName,
+          website: r.website,
+          googleCategory: r.googleCategory,
+          mainCategory: r.mainCategory,
+          // Catégorie générique : seuls les mots du MÉTIER comptent (pas la ville ni « entrepreneur »)
+          searchKeyword: needsSiteProof ? tradeQuery : (r._searchQuery || tradeQuery),
+          strictTrade: needsSiteProof,
+        })),
+        { positiveKeywords: ctx.settings.keywords, blockedKeywords: ctx.settings.blockedKeywords }
+      ), ctx.isCancelled);
+      batch.forEach((b, j) => {
+        if (res[j]?.relevant === false) reject(b.r, b.needsSiteProof ? "categorie_generique" : "verification_site", res[j]?.reason || "Site sans rapport avec le métier");
+        else checked.push(b);
+      });
+    } catch (error) {
+      if (error instanceof CancelledError) { out.cancelled = true; break; }
+      console.error("[discovery] vérification des sites en échec, résultats gardés :", error);
+      checked.push(...batch);
+    }
+  }
+  if (ctx.isCancelled()) out.cancelled = true;
+
+  // Validation des noms (règles locales, puis IA seulement si douteux)
+  await ctx.onPhase?.("Validation des noms…");
+  const localChecked = checked.map(({ r }) => {
+    const local = localCleanCompanyName(r.companyName);
+    if (r.reviewCount != null && r.reviewCount >= 25) {
+      return { r, local: { ...local, isValid: true, confidence: 1.0, needsReview: false, reason: `Auto-validé (${r.reviewCount} avis Google)` } };
+    }
+    return { r, local };
+  });
+  const afterLocal = localChecked.filter(({ r, local }) => {
+    const ok = local.isValid || local.needsReview;
+    if (!ok) reject(r, "nom_invalide", local.reason || "Nom d'entreprise invalide");
+    return ok;
+  });
+  const needsAI = afterLocal.filter(({ local }) => !(local.confidence >= 0.85 && !local.needsReview));
+  if (needsAI.length > 0 && !out.cancelled) {
+    try {
+      const ai = await validateCompanyNames(needsAI.map(({ r }) => ({ rawName: r.companyName, website: r.website, city: r.city, industry: r.industry })));
+      needsAI.forEach((e, i) => { if (ai[i]) e.local = ai[i]; });
+    } catch (error) {
+      console.error("[discovery] validation IA des noms en échec, règles locales gardées :", error);
+    }
+  }
+
+  // Enregistrement (toute la ville : les résultats payés ne sont plus jamais jetés)
+  await ctx.onPhase?.(opts.dryRun ? "Calcul du résultat…" : "Enregistrement des prospects…");
+  for (const { r, local } of afterLocal) {
+    if (!local.isValid && !local.needsReview) { reject(r, "nom_invalide", local.reason || "Nom refusé par la validation"); continue; }
+    if (opts.dryRun) {
+      out.kept.push({ name: local.cleanName || r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, known: false });
+      continue;
+    }
+    if (ctx.isCancelled()) { out.cancelled = true; break; }
+    try {
+      const saved = await createProspectFromResult(r, { workspaceId: ctx.workspaceId, batchId: opts.batchId, name: local.cleanName || r.companyName, confidence: local.confidence, needsReview: local.needsReview });
+      if (!saved) { drop("archive"); continue; }
+      if (saved.created) out.created.push(saved.id);
+      else out.known.push(saved.id);
+      keptResults.push({ r, prospectId: saved.id });
+      out.kept.push({ name: local.cleanName || r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, prospectId: saved.id, known: !saved.created });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Erreur inconnue";
+      console.error(`[discovery] enregistrement de « ${r.companyName} » en échec :`, error);
+      out.errors.push(`${r.companyName}: ${message}`);
+    }
+  }
+
+  // Ce que chaque recherche a apporté (mémoire : une recherche refaite dans 30 jours réutilise ces prospects)
+  const byQuery = new Map<string, string[]>();
+  for (const { r, prospectId } of keptResults) for (const q of r._queries ?? []) byQuery.set(q, [...(byQuery.get(q) ?? []), prospectId]);
+  out.perQuery = search.queries.filter((q) => !q.error).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
+  out.known = [...new Set(out.known)];
+  return out;
 }

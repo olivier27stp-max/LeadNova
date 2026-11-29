@@ -1,0 +1,927 @@
+// File de découverte PERSISTANTE (tables discovery_jobs / discovery_tasks / discovery_job_prospects / discovery_rejections).
+//
+// Pourquoi : l'ancienne découverte tournait dans la mémoire du serveur (promesse lancée « dans le vide » + avancement
+// dans globalThis). Un déploiement la tuait sans bruit, et le rattachement à la campagne, fait seulement à la fin,
+// était perdu avec elle.
+//
+// Maintenant (même modèle que src/lib/enrichment-queue.ts) :
+//  - une découverte = un travail en base + une tâche par ville (PENDING → RUNNING → DONE | FAILED | CANCELLED | SKIPPED) ;
+//  - chaque tâche est prise avec un BAIL (lockedUntil) : serveur arrêté en plein travail → tâche reprise à l'expiration ;
+//  - les résultats Google Maps reçus sont gardés dans la tâche (raw) AVANT le filtrage : une reprise ne repaie rien ;
+//  - le planificateur relance le travailleur chaque minute et au démarrage ;
+//  - erreurs passagères : nouvel essai différé (3 tentatives) ; clé ou crédits refusés : arrêt propre de tout le travail ;
+//  - fin du travail (finalisation, avec bail aussi) : rattachement à la campagne des nouveaux prospects ET des prospects
+//    déjà connus encore libres, compteur mensuel, journal d'activité ; l'avancement est lu en base.
+import { prisma } from "@/lib/db";
+import { Prisma } from "@/generated/prisma/client";
+import { logActivity, generateBatchId } from "@/lib/activity";
+import { CancelledError } from "@/lib/cancellable";
+import {
+  loadTargetingSettings, loadQueryMemory, rememberCityQueries, searchCity, processCity, buildPageCache,
+  ECONOMIC_PLAN, LEGACY_PLAN,
+  type CitySearch, type CityContext, type SearchPlan, type TargetingSettings, type KeptSummary, type QueryStat,
+} from "@/lib/discovery";
+import { expandSearchTerms } from "@/lib/discovery-terms";
+import { runAgeTargetingForBatch } from "@/lib/age-targeting";
+import groundTruthData from "@/data/benchmark-toiture-drummondville.json";
+
+const ACTIVE = ["RUNNING", "CANCELLING", "FINALIZING"];
+export const MAX_TASK_ATTEMPTS = 3;
+/** Bail d'une ville en cours : prolongé à chaque étape (recherches, sites, enregistrement). */
+export const TASK_LEASE_MS = 15 * 60_000;
+/** Bail de la finalisation (le ciblage par âge peut chercher l'année de nombreux prospects). */
+const FINALIZE_LEASE_MS = 20 * 60_000;
+const SHOW_FINISHED_MS = 15 * 60_000;
+/** Outscraper : 3 $ US / 1 000 résultats (au-delà des 500 gratuits par 30 jours). */
+export const PRICE_PER_RESULT = 0.003;
+/** Résultats bruts gardés 7 jours (reprise, vérification), rejets 60 jours. */
+const RAW_KEEP_DAYS = 7;
+const REJECTION_KEEP_DAYS = 60;
+
+export interface BenchmarkPair {
+  label: string;
+  city: string;
+  keywords: string[];
+  /** Calculés au lancement (catégories Google + mots-clés) */
+  terms?: string[];
+  addedTerms?: string[];
+  /** Liste de référence (fichier src/data) */
+  groundTruth?: "toiture-drummondville";
+  expected?: string;
+  /** Ce que l'ancienne découverte avait donné (audit du 29 nov. 2026) */
+  before?: string;
+}
+
+interface JobSettings {
+  targeting: TargetingSettings;
+  terms: string[];
+  addedTerms: string[];
+  targetCities: string[];
+  plan: SearchPlan;
+  companyAge?: string | null;
+  pairs?: BenchmarkPair[];
+}
+
+// ─── État du processus (un seul travailleur par serveur) ───
+interface WorkerState {
+  running: boolean;
+  cancelled: Set<string>;
+  lastCleanup: number;
+}
+const G = globalThis as unknown as { __discoveryQueue?: WorkerState };
+function state(): WorkerState {
+  return (G.__discoveryQueue ??= { running: false, cancelled: new Set(), lastCleanup: 0 });
+}
+
+export class DiscoveryConflictError extends Error {}
+export class DiscoveryInputError extends Error {}
+
+async function assertNoActiveJob(workspaceId: string) {
+  const active = await prisma.discoveryJob.findFirst({
+    where: { workspaceId, status: { in: ACTIVE } },
+    select: { kind: true },
+  });
+  if (active) {
+    throw new DiscoveryConflictError(
+      active.kind === "benchmark"
+        ? "Un banc d'essai est en cours : attends sa fin ou arrête-le avant de lancer une découverte."
+        : "Une découverte est déjà en cours pour cet espace de travail. Attendez qu'elle se termine ou arrêtez-la."
+    );
+  }
+}
+
+const json = (v: unknown) => v as Prisma.InputJsonValue;
+
+// ─── Mise en file ───
+
+export async function enqueueDiscovery(o: {
+  workspaceId: string;
+  city: string;
+  industry?: string;
+  target: number;
+  campaignId?: string | null;
+  userId?: string;
+  start?: boolean;
+}) {
+  await assertNoActiveJob(o.workspaceId);
+  const targeting = await loadTargetingSettings(o.workspaceId);
+  const cities = o.city === "all" ? targeting.cities : [o.city];
+  if (cities.length === 0) {
+    throw new DiscoveryInputError("Aucune ville configurée dans Ciblage. Allez dans Paramètres > Ciblage pour ajouter des villes.");
+  }
+  const auto = targeting.autoTerms !== false;
+  const { terms, added } = await expandSearchTerms(o.workspaceId, targeting.keywords, auto);
+  const settings: JobSettings = {
+    targeting,
+    terms,
+    addedTerms: added,
+    targetCities: cities,
+    plan: auto ? ECONOMIC_PLAN : { ...ECONOMIC_PLAN, autoTerms: false },
+    companyAge: targeting.companyAge ?? null,
+  };
+  const job = await prisma.discoveryJob.create({
+    data: {
+      workspaceId: o.workspaceId,
+      kind: "discover",
+      target: o.target,
+      campaignId: o.campaignId || null,
+      batchId: generateBatchId(),
+      industry: o.industry || null,
+      settings: json(settings),
+      current: cities[0],
+    },
+  });
+  await prisma.discoveryTask.createMany({
+    data: cities.map((city, ord) => ({ jobId: job.id, workspaceId: o.workspaceId, city, ord })),
+  });
+  await logActivity({
+    workspaceId: o.workspaceId,
+    userId: o.userId,
+    action: "discovery_started",
+    type: "info",
+    title: `Découverte lancée (${cities.length === 1 ? cities[0] : `${cities.length} villes`})`,
+    details: added.length ? `Catégories Google ajoutées : ${added.join(", ")}` : undefined,
+    importBatchId: job.batchId,
+    metadata: { jobId: job.id, cities: cities.length, target: o.target, campaign_id: o.campaignId ?? null, added_terms: added },
+  });
+  if (o.start !== false) kickDiscoveryWorker();
+  return { jobId: job.id, totalCities: cities.length, target: o.target, addedTerms: added };
+}
+
+const TOITURE = ["couvreur", "toiture", "réfection de toiture", "bardeaux", "toit plat", "membrane élastomère"];
+const LAVAGE = ["lavage de vitres", "laveur de vitres", "lavage à pression"];
+
+/** Banc d'essai de l'audit : toiture Drummondville en premier (liste de référence), puis 3 villes et un 2e métier. */
+export const DEFAULT_BENCHMARK_PAIRS: BenchmarkPair[] = [
+  { label: "Toiture — Drummondville", city: "Drummondville", keywords: TOITURE, groundTruth: "toiture-drummondville", expected: "11–12 couvreurs actifs dans la ville (22 listés), ~25 à 30 km (39 listés)", before: "2 affichés sous Drummondville, 7 dans la région" },
+  { label: "Toiture — Saguenay", city: "Saguenay", keywords: TOITURE, expected: "~25–40 (estimé)", before: "0" },
+  { label: "Toiture — Victoriaville", city: "Victoriaville", keywords: TOITURE, expected: "~10–15 (estimé)", before: "4" },
+  { label: "Toiture — Sherbrooke (témoin)", city: "Sherbrooke", keywords: TOITURE, expected: "~35–50 (estimé)", before: "22 (+8 villes voisines)" },
+  { label: "Lavage / vitres — Drummondville", city: "Drummondville", keywords: LAVAGE, expected: "~10–15 (estimé)", before: "~7 dans la campagne" },
+];
+
+/**
+ * Banc d'essai (mesure réelle, rien n'est enregistré) : pour chaque couple métier + ville, la recherche « après »
+ * (mode économique) puis « avant » (ancien plan : mots-clés seulement, 20 résultats, pas de voisines). La mesure
+ * « avant » réutilise les pages déjà reçues par « après » : mêmes réponses de Google, presque sans frais.
+ */
+export async function enqueueBenchmark(o: { workspaceId: string; pairs?: BenchmarkPair[]; userId?: string; start?: boolean }) {
+  if (!process.env.OUTSCRAPER_API_KEY) {
+    throw new DiscoveryInputError("Le banc d'essai mesure les recherches Outscraper : la clé OUTSCRAPER_API_KEY n'est pas configurée sur le serveur.");
+  }
+  await assertNoActiveJob(o.workspaceId);
+  const targeting = await loadTargetingSettings(o.workspaceId);
+  const pairs: BenchmarkPair[] = [];
+  for (const p of o.pairs ?? DEFAULT_BENCHMARK_PAIRS) {
+    const { terms, added } = await expandSearchTerms(o.workspaceId, p.keywords, true);
+    pairs.push({ ...p, terms, addedTerms: added });
+  }
+  const settings: JobSettings = {
+    // Recherches modèles et âge propres à l'espace de travail : hors mesure
+    targeting: { ...targeting, searchQueries: [], companyAge: undefined },
+    terms: [],
+    addedTerms: [],
+    targetCities: [],
+    plan: ECONOMIC_PLAN,
+    pairs,
+  };
+  const job = await prisma.discoveryJob.create({
+    data: { workspaceId: o.workspaceId, kind: "benchmark", target: 0, batchId: generateBatchId(), settings: json(settings), current: pairs[0]?.label },
+  });
+  await prisma.discoveryTask.createMany({
+    data: pairs.flatMap((p, i) => [
+      { jobId: job.id, workspaceId: o.workspaceId, city: p.city, ord: i * 2, config: "apres" },
+      { jobId: job.id, workspaceId: o.workspaceId, city: p.city, ord: i * 2 + 1, config: "avant" },
+    ]),
+  });
+  await logActivity({
+    workspaceId: o.workspaceId,
+    userId: o.userId,
+    action: "discovery_benchmark_started",
+    type: "info",
+    title: `Banc d'essai de la découverte lancé (${pairs.length} couples métier + ville)`,
+    metadata: { jobId: job.id, pairs: pairs.map((p) => p.label) },
+  });
+  if (o.start !== false) kickDiscoveryWorker();
+  return { jobId: job.id, pairs: pairs.length };
+}
+
+// ─── Arrêt ───
+
+export async function cancelDiscovery(workspaceId: string, kind: "discover" | "benchmark" = "discover"): Promise<boolean> {
+  const job = await prisma.discoveryJob.findFirst({
+    where: { workspaceId, kind, status: "RUNNING" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!job) return false;
+  await prisma.discoveryJob.update({ where: { id: job.id }, data: { status: "CANCELLING", phase: "Arrêt en cours…" } });
+  state().cancelled.add(job.id);
+  await prisma.discoveryTask.updateMany({
+    where: { jobId: job.id, status: "PENDING" },
+    data: { status: "CANCELLED", finishedAt: new Date() },
+  });
+  await finalizeJob(job.id);
+  return true;
+}
+
+// ─── Avancement (lu en base, même forme que l'ancien avancement en mémoire) ───
+
+export interface DiscoveryProgressView {
+  status: "idle" | "running" | "done" | "error" | "cancelled";
+  jobId?: string;
+  target: number;
+  found: number;
+  newCount: number;
+  knownCount: number;
+  filteredOut: number;
+  filterPhase: string;
+  currentCity: string;
+  round: number;
+  startedAt: number;
+  totalCities: number;
+  completedCities: number;
+  error?: string;
+  result?: Record<string, unknown>;
+}
+
+export async function getDiscoveryProgress(workspaceId: string, kind: "discover" | "benchmark" = "discover", now: Date = new Date()): Promise<DiscoveryProgressView> {
+  const idle: DiscoveryProgressView = { status: "idle", target: 0, found: 0, newCount: 0, knownCount: 0, filteredOut: 0, filterPhase: "", currentCity: "", round: 1, startedAt: 0, totalCities: 0, completedCities: 0 };
+  const job = await prisma.discoveryJob.findFirst({ where: { workspaceId, kind }, orderBy: { createdAt: "desc" } });
+  if (!job) return idle;
+  const finished = !ACTIVE.includes(job.status);
+  // Le banc d'essai reste consultable ; une découverte terminée redevient « idle » après 15 min
+  if (kind === "discover" && finished && job.finishedAt && now.getTime() - new Date(job.finishedAt).getTime() > SHOW_FINISHED_MS) return idle;
+
+  const totalCities = await prisma.discoveryTask.count({ where: { jobId: job.id } });
+  const open = await prisma.discoveryTask.count({ where: { jobId: job.id, status: { in: ["PENDING", "RUNNING"] } } });
+  const status = !finished ? "running" : job.status === "DONE" ? "done" : job.status === "CANCELLED" ? "cancelled" : "error";
+  return {
+    status,
+    jobId: job.id,
+    target: job.target,
+    found: job.foundCount,
+    newCount: job.newCount,
+    knownCount: job.knownCount,
+    filteredOut: job.filteredOut,
+    filterPhase: finished ? "" : job.phase ?? "",
+    currentCity: finished ? "" : job.current ?? "",
+    round: 1,
+    startedAt: new Date(job.createdAt).getTime(),
+    totalCities,
+    completedCities: totalCities - open,
+    error: status === "error"
+      ? `${job.error || "La découverte a échoué."}${job.newCount > 0 ? ` (${job.newCount} nouveau${job.newCount > 1 ? "x" : ""} prospect${job.newCount > 1 ? "s" : ""} enregistré${job.newCount > 1 ? "s" : ""} avant l'arrêt)` : ""}`
+      : undefined,
+    result: finished && job.result ? (job.result as Record<string, unknown>) : undefined,
+  };
+}
+
+// ─── Travailleur ───
+
+/** Lance le travailleur s'il ne tourne pas déjà (sans attendre). Appelé à la mise en file et chaque minute. */
+export function kickDiscoveryWorker(): void {
+  const s = state();
+  if (s.running) return;
+  s.running = true;
+  runDiscoveryWorker()
+    .catch((err) => console.error("[discovery-queue] travailleur arrêté sur une erreur (relancé à la prochaine minute) :", err instanceof Error ? err.message : err))
+    .finally(() => { s.running = false; });
+}
+
+/** Une passe : reprise des villes abandonnées, puis les villes une à une jusqu'à vider la file. */
+export async function runDiscoveryWorker(opts: { now?: () => Date } = {}): Promise<void> {
+  const now = opts.now ?? (() => new Date());
+  await recoverStale(now());
+  for (;;) {
+    const task = await claimNext(now());
+    if (!task) break;
+    await processTask(task, now);
+  }
+  await cleanupOld(now());
+}
+
+type ClaimedTask = {
+  id: string;
+  jobId: string;
+  workspaceId: string;
+  city: string;
+  ord: number;
+  config: string | null;
+  attempts: number;
+  raw: unknown;
+};
+
+/** Prend la prochaine ville (un seul travail à la fois par ville ; conditionnel : jamais deux fois la même). */
+async function claimNext(at: Date): Promise<ClaimedTask | null> {
+  const jobs = await prisma.discoveryJob.findMany({
+    where: { status: "RUNNING" },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, kind: true, target: true, newCount: true },
+  });
+  for (const job of jobs) {
+    // Cible atteinte : les villes restantes ne sont pas cherchées (rien n'est payé ni mémorisé pour elles)
+    if (job.kind === "discover" && job.target > 0 && job.newCount >= job.target) {
+      await prisma.discoveryTask.updateMany({ where: { jobId: job.id, status: "PENDING" }, data: { status: "SKIPPED", finishedAt: at } });
+      await finalizeJob(job.id, at);
+      continue;
+    }
+    const busy = await prisma.discoveryTask.count({ where: { jobId: job.id, status: "RUNNING" } });
+    if (busy > 0) continue;
+    const cand = await prisma.discoveryTask.findFirst({
+      where: { jobId: job.id, status: "PENDING", availableAt: { lte: at } },
+      orderBy: { ord: "asc" },
+    });
+    if (!cand) {
+      await finalizeJob(job.id, at);
+      continue;
+    }
+    const attempts = (cand.attempts ?? 0) + 1; // lu avant la mise à jour
+    const won = await prisma.discoveryTask.updateMany({
+      where: { id: cand.id, status: "PENDING" },
+      data: { status: "RUNNING", attempts: { increment: 1 }, lockedUntil: new Date(at.getTime() + TASK_LEASE_MS) },
+    });
+    if (won.count === 1) {
+      return { id: cand.id, jobId: cand.jobId, workspaceId: cand.workspaceId, city: cand.city, ord: cand.ord, config: cand.config, attempts, raw: cand.raw };
+    }
+  }
+  return null;
+}
+
+/** Erreur passagère (réseau, base, délai) : vaut un nouvel essai. */
+export function isTransient(msg: string): boolean {
+  return /timeout|délai|ECONN|ETIMEDOUT|EAI_AGAIN|socket|fetch failed|network|P1001|P1017|P2024|Can't reach database|Connection terminated|too many clients/i.test(msg);
+}
+
+async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
+  const s = state();
+  const job = await prisma.discoveryJob.findUnique({ where: { id: task.jobId } });
+  if (!job || job.status !== "RUNNING") {
+    await prisma.discoveryTask.update({ where: { id: task.id }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
+    await finalizeJob(task.jobId, now());
+    return;
+  }
+  const settings = job.settings as unknown as JobSettings;
+  const benchmark = job.kind === "benchmark";
+  const pair = benchmark ? settings.pairs?.[Math.floor(task.ord / 2)] : undefined;
+  const before = task.config === "avant";
+  const label = pair ? `${pair.label} (${before ? "avant" : "après"})` : task.city;
+
+  // Étape en cours + prolongation du bail : écritures une à la fois et au plus toutes les 2 s
+  let stopRequested = false;
+  let lastWrite = 0;
+  let chain: Promise<void> = Promise.resolve();
+  const onPhase = (phase: string): Promise<void> => {
+    const t = Date.now();
+    if (t - lastWrite < 2000) return chain;
+    lastWrite = t;
+    chain = chain.then(async () => {
+      try {
+        const j = await prisma.discoveryJob.findUnique({ where: { id: job.id }, select: { status: true } });
+        if (!j || j.status !== "RUNNING") stopRequested = true;
+        await prisma.discoveryJob.update({ where: { id: job.id }, data: { phase } });
+        await prisma.discoveryTask.update({ where: { id: task.id }, data: { lockedUntil: new Date(now().getTime() + TASK_LEASE_MS) } });
+      } catch { /* l'avancement n'est qu'indicatif */ }
+    });
+    return chain;
+  };
+  const isCancelled = () => stopRequested || s.cancelled.has(job.id);
+
+  try {
+    await prisma.discoveryJob.update({ where: { id: job.id }, data: { current: label, phase: "Recherches Google Maps…" } });
+    const ctx: CityContext = pair
+      ? {
+          workspaceId: job.workspaceId,
+          city: pair.city,
+          settings: { ...settings.targeting, keywords: pair.keywords },
+          terms: before ? pair.keywords : pair.terms ?? pair.keywords,
+          targetCities: [pair.city],
+          plan: before ? LEGACY_PLAN : ECONOMIC_PLAN,
+          isCancelled,
+          onPhase,
+          ignoreExisting: true,
+        }
+      : {
+          workspaceId: job.workspaceId,
+          city: task.city,
+          settings: settings.targeting,
+          terms: settings.terms,
+          targetCities: settings.targetCities,
+          plan: settings.plan,
+          industry: job.industry ?? undefined,
+          isCancelled,
+          onPhase,
+          memory: await loadQueryMemory(job.workspaceId, now()),
+        };
+    if (pair && before) {
+      const after = await prisma.discoveryTask.findFirst({ where: { jobId: job.id, ord: task.ord - 1 }, select: { raw: true } });
+      if (after?.raw) ctx.pageCache = buildPageCache(after.raw as unknown as CitySearch);
+    }
+
+    // Résultats déjà payés (reprise après un redémarrage) : on ne recherche pas une 2e fois
+    let search = task.raw as CitySearch | null;
+    if (!search) {
+      search = await searchCity(ctx);
+      await prisma.discoveryTask.update({ where: { id: task.id }, data: { raw: json(search) } });
+    }
+    const outcome = await processCity(ctx, search, { batchId: job.batchId, dryRun: benchmark });
+    await chain;
+    const cancelled = outcome.cancelled || isCancelled();
+
+    const knownIds = outcome.known.filter((id) => !outcome.created.includes(id));
+    const reusedIds = outcome.reused.filter((id) => !outcome.created.includes(id) && !knownIds.includes(id));
+    if (!benchmark) {
+      const links = [
+        ...outcome.created.map((prospectId) => ({ prospectId, kind: "NEW" })),
+        ...knownIds.map((prospectId) => ({ prospectId, kind: "KNOWN" })),
+        ...reusedIds.map((prospectId) => ({ prospectId, kind: "REUSED" })),
+      ];
+      if (links.length) {
+        await prisma.discoveryJobProspect.createMany({
+          data: links.map((l) => ({ ...l, jobId: job.id, workspaceId: job.workspaceId })),
+          skipDuplicates: true,
+        });
+      }
+      if (outcome.rejections.length) {
+        await prisma.discoveryRejection.createMany({
+          data: outcome.rejections.map((r) => ({
+            jobId: job.id,
+            workspaceId: job.workspaceId,
+            companyName: r.companyName.slice(0, 300),
+            city: r.city || null,
+            stage: r.stage,
+            reason: r.reason.slice(0, 500),
+            data: json(r.data),
+          })),
+        });
+      }
+      // Mémoire APRÈS l'enregistrement : une ville arrêtée en route ne bloque aucune recherche
+      if (!cancelled) await rememberCityQueries(job.workspaceId, task.city, outcome.perQuery, now());
+    }
+
+    const stats = {
+      found: outcome.found,
+      created: outcome.created.length,
+      known: knownIds.length,
+      reused: reusedIds.length,
+      rejected: outcome.rejections.length,
+      drops: outcome.drops,
+      records: search.records,
+      avoided: search.avoided,
+      skipped: search.skipped.length,
+      queries: search.queries,
+      errors: outcome.errors.slice(0, 10),
+      ...(benchmark ? { kept: outcome.kept.map(({ name, city, searchCity: sc, phone, website, placeId }) => ({ name, city, searchCity: sc, phone, website, placeId })) } : {}),
+    };
+    await prisma.discoveryTask.update({
+      where: { id: task.id },
+      data: { status: cancelled ? "CANCELLED" : "DONE", stats: json(stats), newCount: outcome.created.length, error: null, lockedUntil: null, finishedAt: now() },
+    });
+    await prisma.discoveryJob.update({
+      where: { id: job.id },
+      data: {
+        foundCount: { increment: outcome.found },
+        newCount: { increment: outcome.created.length },
+        knownCount: { increment: knownIds.length + reusedIds.length },
+        filteredOut: { increment: outcome.rejections.length },
+      },
+    });
+    if (search.quotaError) await stopForQuota(job.id, job.workspaceId, search.quotaError, now());
+  } catch (err) {
+    await chain;
+    if (err instanceof CancelledError) {
+      await prisma.discoveryTask.update({ where: { id: task.id }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
+    } else {
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+      const retry = isTransient(msg) && task.attempts < MAX_TASK_ATTEMPTS;
+      console.error(`[discovery-queue] ${label} (essai ${task.attempts}) : ${msg}${retry ? " — nouvel essai plus tard" : ""}`);
+      await prisma.discoveryTask.update({
+        where: { id: task.id },
+        data: retry
+          ? { status: "PENDING", error: msg, lockedUntil: null, availableAt: new Date(now().getTime() + 30_000 * task.attempts) }
+          : { status: "FAILED", error: msg, lockedUntil: null, finishedAt: now() },
+      });
+    }
+  }
+  await finalizeJob(job.id, now());
+}
+
+/** Clé refusée ou crédits épuisés : toutes les villes suivantes échoueraient (et coûteraient un appel chacune). */
+async function stopForQuota(jobId: string, workspaceId: string, message: string, at: Date) {
+  await prisma.discoveryJob.update({ where: { id: jobId }, data: { error: message } });
+  await prisma.discoveryTask.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", error: message, finishedAt: at } });
+  await logActivity({
+    workspaceId,
+    action: "discovery_error",
+    type: "error",
+    title: "Découverte arrêtée : Google Maps refuse les recherches",
+    details: message,
+    metadata: { jobId },
+  });
+}
+
+/** Villes « RUNNING » dont le bail a expiré (redémarrage, déploiement) : remises dans la file, ou en échec après 3 tentatives. */
+export async function recoverStale(at: Date = new Date()): Promise<number> {
+  const failed = await prisma.discoveryTask.updateMany({
+    where: { status: "RUNNING", lockedUntil: { lt: at }, attempts: { gte: MAX_TASK_ATTEMPTS } },
+    data: { status: "FAILED", error: "Interrompue plusieurs fois (redémarrages du serveur)", lockedUntil: null, finishedAt: at },
+  });
+  const resumed = await prisma.discoveryTask.updateMany({
+    where: { status: "RUNNING", lockedUntil: { lt: at } },
+    data: { status: "PENDING", lockedUntil: null, availableAt: at },
+  });
+  if (resumed.count || failed.count) console.log(`[discovery-queue] reprise après arrêt : ${resumed.count} ville(s) remise(s) dans la file, ${failed.count} en échec`);
+  // Finalisation interrompue (bail expiré) : reprise (rattachement idempotent)
+  const stuck = await prisma.discoveryJob.findMany({
+    where: { status: { in: ["FINALIZING", "CANCELLING"] } },
+    select: { id: true },
+  });
+  for (const j of stuck) await finalizeJob(j.id, at);
+  return resumed.count;
+}
+
+// ─── Fin du travail ───
+
+/** Termine le travail s'il ne reste plus de ville à chercher. Idempotent, protégé par un bail. */
+export async function finalizeJob(jobId: string, at: Date = new Date()): Promise<void> {
+  const job = await prisma.discoveryJob.findUnique({ where: { id: jobId } });
+  if (!job) return;
+  if (job.status === "FINALIZING") {
+    if (job.lockedUntil && new Date(job.lockedUntil) > at) return; // une autre boucle finalise
+  } else if (job.status !== "RUNNING" && job.status !== "CANCELLING") {
+    return;
+  }
+  const running = await prisma.discoveryTask.count({ where: { jobId, status: "RUNNING" } });
+  const pending = await prisma.discoveryTask.count({ where: { jobId, status: "PENDING" } });
+  if (running > 0 || (job.status === "RUNNING" && pending > 0)) return;
+  if (pending > 0) {
+    await prisma.discoveryTask.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", finishedAt: at } });
+  }
+
+  const won = await prisma.discoveryJob.updateMany({
+    where: { id: jobId, status: job.status, ...(job.status === "FINALIZING" ? { lockedUntil: { lt: at } } : {}) },
+    data: { status: "FINALIZING", phase: "Finalisation…", lockedUntil: new Date(at.getTime() + FINALIZE_LEASE_MS) },
+  });
+  if (won.count === 0) return;
+  const cancelled = !job.error && (await prisma.discoveryTask.count({ where: { jobId, status: "CANCELLED" } })) > 0;
+
+  try {
+    const result = job.kind === "benchmark" ? await finalizeBenchmark(job) : await finalizeDiscovery(job, cancelled);
+    await prisma.discoveryJob.update({
+      where: { id: jobId },
+      data: {
+        status: job.error ? "FAILED" : cancelled ? "CANCELLED" : "DONE",
+        result: json(result),
+        finishedAt: new Date(),
+        lockedUntil: null,
+        current: null,
+        phase: null,
+      },
+    });
+    state().cancelled.delete(jobId);
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    console.error(`[discovery-queue] finalisation de ${jobId} en échec : ${msg}`);
+    if (isTransient(msg)) {
+      // Nouvel essai à la prochaine minute (bail raccourci)
+      await prisma.discoveryJob.update({ where: { id: jobId }, data: { lockedUntil: new Date(at.getTime() + 60_000) } });
+    } else {
+      await prisma.discoveryJob.update({
+        where: { id: jobId },
+        data: { status: "FAILED", error: `Finalisation impossible : ${msg}`, finishedAt: new Date(), lockedUntil: null, phase: null },
+      });
+      state().cancelled.delete(jobId);
+    }
+  }
+}
+
+type JobRow = NonNullable<Awaited<ReturnType<typeof prisma.discoveryJob.findUnique>>>;
+type TaskStats = {
+  found?: number; created?: number; known?: number; reused?: number; rejected?: number; records?: number; avoided?: number; skipped?: number;
+  drops?: Record<string, number>; queries?: QueryStat[]; errors?: string[];
+  kept?: Pick<KeptSummary, "name" | "city" | "searchCity" | "phone" | "website" | "placeId">[];
+};
+
+function aggregate(tasks: { stats: unknown }[]) {
+  const t = { queriesAttempted: 0, queriesWithResults: 0, queriesFailed: 0, queriesSkipped: 0, records: 0, avoided: 0, errors: [] as string[], drops: {} as Record<string, number> };
+  for (const row of tasks) {
+    const st = (row.stats ?? {}) as TaskStats;
+    for (const q of st.queries ?? []) {
+      t.queriesAttempted++;
+      if (q.error) { t.queriesFailed++; t.errors.push(`${q.query}: ${q.error}`); }
+      else if (q.received > 0) t.queriesWithResults++;
+    }
+    t.queriesSkipped += st.skipped ?? 0;
+    t.records += st.records ?? 0;
+    t.avoided += st.avoided ?? 0;
+    t.errors.push(...(st.errors ?? []));
+    for (const [k, v] of Object.entries(st.drops ?? {})) t.drops[k] = (t.drops[k] ?? 0) + v;
+  }
+  return t;
+}
+
+/** Prospects déjà connus qu'une nouvelle campagne peut prendre : jamais contactés et dans aucune autre campagne. */
+async function eligibleKnown(workspaceId: string, campaignId: string, ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const free = await prisma.prospect.findMany({
+    where: { id: { in: ids }, workspaceId, archivedAt: null, status: { in: ["NEW", "ENRICHED"] } },
+    select: { id: true },
+  });
+  const contacts = await prisma.campaignContact.findMany({
+    where: { prospectId: { in: free.map((p) => p.id) } },
+    select: { prospectId: true, campaignId: true },
+  });
+  const elsewhere = new Set(contacts.filter((c) => c.campaignId !== campaignId).map((c) => c.prospectId));
+  return free.map((p) => p.id).filter((id) => !elsewhere.has(id));
+}
+
+async function incrementDiscoveryUsage(workspaceId: string, count: number) {
+  try {
+    const row = await prisma.appSettings.findFirst({ where: { workspaceId }, select: { id: true, data: true } });
+    if (!row) return;
+    const data = (row.data as Record<string, unknown>) || {};
+    const sub = (data.subscription as Record<string, unknown>) || {};
+    const periodStartVal = sub.currentPeriodStart as string | undefined;
+    const nowDate = new Date();
+    const pDate = periodStartVal ? new Date(periodStartVal) : null;
+    const newMonth = !pDate || pDate.getMonth() !== nowDate.getMonth() || pDate.getFullYear() !== nowDate.getFullYear();
+    const prevUsed = newMonth ? 0 : ((sub.discoveriesUsedThisMonth as number) || 0);
+    await prisma.appSettings.update({
+      where: { id: row.id },
+      data: {
+        data: json({
+          ...data,
+          subscription: {
+            ...sub,
+            discoveriesUsedThisMonth: prevUsed + count,
+            currentPeriodStart: newMonth ? nowDate.toISOString() : (periodStartVal || nowDate.toISOString()),
+          },
+        }),
+      },
+    });
+  } catch { /* compteur indicatif */ }
+}
+
+async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Record<string, unknown>> {
+  const settings = job.settings as unknown as JobSettings;
+  const links = await prisma.discoveryJobProspect.findMany({ where: { jobId: job.id }, select: { prospectId: true, kind: true } });
+  const newIds = links.filter((l) => l.kind === "NEW").map((l) => l.prospectId);
+  const otherIds = links.filter((l) => l.kind !== "NEW").map((l) => l.prospectId);
+
+  // Rattachement à la campagne : nouveaux prospects + prospects déjà connus encore libres
+  let addedToCampaign = 0;
+  let ageMatched: number | null = null;
+  let attachedKnown = 0;
+  if (job.campaignId && (newIds.length || otherIds.length)) {
+    const campaign = await prisma.campaign.findFirst({
+      where: { id: job.campaignId, workspaceId: job.workspaceId },
+      select: { id: true, number: true, name: true },
+    });
+    if (!campaign) {
+      await logActivity({
+        workspaceId: job.workspaceId,
+        action: "discovery_error",
+        type: "error",
+        title: "Découverte : campagne introuvable",
+        details: "Les prospects trouvés n'ont pas pu être ajoutés à la campagne choisie (supprimée ?)",
+        metadata: { campaign_id: job.campaignId, batch_id: job.batchId, jobId: job.id },
+      });
+    } else {
+      const known = await eligibleKnown(job.workspaceId, campaign.id, otherIds);
+      const ids = [...new Set([...newIds, ...known])];
+      attachedKnown = known.length;
+      if (ids.length) {
+        if (settings.companyAge) {
+          await prisma.discoveryJob.update({ where: { id: job.id }, data: { phase: `Recherche de l'année de ${ids.length} prospect(s)…` } });
+          const res = await runAgeTargetingForBatch({
+            workspaceId: job.workspaceId,
+            batchId: job.batchId,
+            campaignId: campaign.id,
+            companyAge: settings.companyAge,
+            prospectIds: ids,
+            // Arrêt demandé : pas de nouvelle recherche d'année, seulement les âges déjà connus
+            isCancelled: () => cancelled || state().cancelled.has(job.id),
+          });
+          addedToCampaign = res?.added ?? 0;
+          ageMatched = res?.matched ?? null;
+        } else {
+          const { count } = await prisma.campaignContact.createMany({
+            data: ids.map((prospectId) => ({ campaignId: campaign.id, prospectId })),
+            skipDuplicates: true,
+          });
+          addedToCampaign = count;
+        }
+        await logActivity({
+          workspaceId: job.workspaceId,
+          action: "campaign_contacts_added",
+          type: "success",
+          title: `Découverte : ${addedToCampaign} prospect(s) ajouté(s) à la campagne`,
+          details: `#${campaign.number} ${campaign.name} — ${newIds.length} nouveau(x), ${known.length} déjà connu(s) encore libre(s)`,
+          relatedEntityType: "campaign",
+          relatedEntityId: campaign.id,
+          importBatchId: job.batchId,
+          metadata: { campaign_id: campaign.id, batch_id: job.batchId, jobId: job.id, added: addedToCampaign, new: newIds.length, known: known.length },
+        });
+      }
+    }
+  }
+
+  if (!job.usageCounted && job.newCount > 0) {
+    await incrementDiscoveryUsage(job.workspaceId, job.newCount);
+    await prisma.discoveryJob.update({ where: { id: job.id }, data: { usageCounted: true } });
+  }
+
+  const tasks = await prisma.discoveryTask.findMany({ where: { jobId: job.id }, orderBy: { ord: "asc" }, select: { city: true, status: true, stats: true } });
+  const agg = aggregate(tasks);
+  const reused = links.filter((l) => l.kind === "REUSED").length;
+  const known = links.filter((l) => l.kind === "KNOWN").length;
+  const cityLabel = settings.targetCities.length === 1 ? settings.targetCities[0] : `${settings.targetCities.length} villes`;
+  const warning = job.foundCount === 0 && agg.queriesFailed > 0
+    ? `${agg.queriesFailed}/${agg.queriesAttempted} recherche(s) Google Maps en échec. ${agg.errors[0] ?? ""}`.trim()
+    : undefined;
+
+  await logActivity({
+    workspaceId: job.workspaceId,
+    action: "discovery_completed",
+    type: job.error ? "error" : cancelled ? "warning" : job.newCount > 0 ? "success" : "info",
+    title: job.error ? "Découverte arrêtée (Google Maps refuse les recherches)" : cancelled ? "Découverte arrêtée" : "Découverte terminée",
+    details: `${job.newCount} nouveaux prospects, ${known + reused} déjà connus, ${job.filteredOut} rejetés sur ${job.foundCount} entreprises (${cityLabel})`,
+    importBatchId: job.newCount > 0 ? job.batchId : undefined,
+    metadata: {
+      jobId: job.id,
+      prospects_created: job.newCount,
+      total_found: job.foundCount,
+      known,
+      reused,
+      rejected: job.filteredOut,
+      queries_attempted: agg.queriesAttempted,
+      queries_failed: agg.queriesFailed,
+      queries_skipped: agg.queriesSkipped,
+      queries_avoided: agg.avoided,
+      results_billed: agg.records,
+      estimated_cost_usd: Math.round(agg.records * PRICE_PER_RESULT * 100) / 100,
+      errors: agg.errors.slice(0, 5),
+      cities: settings.targetCities.length,
+      added_terms: settings.addedTerms,
+      cancelled,
+      error: job.error,
+      campaign_id: job.campaignId,
+      added_to_campaign: addedToCampaign,
+      attached_known: attachedKnown,
+      filter_drops: agg.drops,
+    },
+  });
+
+  return {
+    message: cancelled ? `Recherche arrêtée (${job.newCount} nouveaux trouvés avant l'arrêt)` : `Découverte terminée (${cityLabel})`,
+    jobId: job.id,
+    total: job.foundCount,
+    found: job.foundCount,
+    new: job.newCount,
+    known,
+    reused,
+    rejected: job.filteredOut,
+    target: job.target,
+    rounds: 1,
+    cancelled,
+    error: job.error,
+    addedToCampaign,
+    attachedKnown,
+    ageMatched,
+    batchId: job.newCount > 0 ? job.batchId : null,
+    companyAge: settings.companyAge ?? null,
+    addedTerms: settings.addedTerms,
+    resultsBilled: agg.records,
+    estimatedCost: Math.round(agg.records * PRICE_PER_RESULT * 100) / 100,
+    cities: tasks.map((t) => ({ city: t.city, status: t.status, created: ((t.stats ?? {}) as TaskStats).created ?? 0, known: ((t.stats ?? {}) as TaskStats).known ?? 0, rejected: ((t.stats ?? {}) as TaskStats).rejected ?? 0 })),
+    diagnostics: {
+      queriesAttempted: agg.queriesAttempted,
+      queriesWithResults: agg.queriesWithResults,
+      queriesFailed: agg.queriesFailed,
+      queriesSkipped: agg.queriesSkipped,
+      queriesAvoided: agg.avoided,
+      errors: agg.errors.slice(0, 20),
+      drops: agg.drops,
+    },
+    warning,
+  };
+}
+
+// ─── Banc d'essai : comparaison avant / après ───
+
+type GroundTruthCompany = { name: string; municipality: string; phones: string[]; site: string | null; inCity: boolean; within30km: boolean };
+const GROUND_TRUTH: Record<string, GroundTruthCompany[]> = {
+  "toiture-drummondville": (groundTruthData as { companies: GroundTruthCompany[] }).companies,
+};
+
+const fold = (t: string) => t.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+const LEGAL = new Set(["inc", "ltee", "ltd", "enr", "senc", "quebec", "les", "le", "la", "de", "du", "des", "et", "the", "and", "toitures", "toiture", "couvreur", "couvreurs", "roofing"]);
+const nameTokens = (n: string) => fold(n).replace(/\(.*?\)/g, " ").split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !LEGAL.has(w) && !/^\d+$/.test(w));
+const digits = (p?: string | null) => (p || "").replace(/\D/g, "").slice(-10);
+const domain = (u?: string | null) => {
+  const m = fold(u || "").match(/([a-z0-9-]+\.)+[a-z]{2,}/);
+  return m ? m[0].replace(/^www\./, "") : null;
+};
+
+/** Une entreprise de la liste de référence est-elle parmi les résultats gardés ? (téléphone, site ou nom) */
+export function matchesGroundTruth(gt: GroundTruthCompany, kept: { name: string; phone?: string; website?: string }[]): boolean {
+  const gtTokens = nameTokens(gt.name);
+  return kept.some((k) => {
+    const ph = digits(k.phone);
+    if (ph.length === 10 && gt.phones.includes(ph)) return true;
+    const d = domain(k.website);
+    if (d && gt.site && d === gt.site) return true;
+    const kt = nameTokens(k.name);
+    if (!gtTokens.length || !kt.length) return false;
+    const common = gtTokens.filter((w) => kt.includes(w)).length;
+    return common / Math.min(gtTokens.length, kt.length) >= 0.75;
+  });
+}
+
+function summarizeSide(stats: TaskStats | null | undefined, pair: BenchmarkPair) {
+  if (!stats) return null;
+  const kept = stats.kept ?? [];
+  const city = fold(pair.city);
+  const out: Record<string, unknown> = {
+    queries: (stats.queries ?? []).length,
+    neighbourQueries: (stats.queries ?? []).filter((q) => q.kind === "neighbour").length,
+    pagesBeyondFirst: (stats.queries ?? []).reduce((n, q) => n + Math.max(0, (q.pages ?? 1) - 1), 0),
+    results: stats.records ?? 0,
+    cost: Math.round((stats.records ?? 0) * PRICE_PER_RESULT * 100) / 100,
+    found: stats.found ?? 0,
+    kept: kept.length,
+    keptInCity: kept.filter((k) => fold(k.searchCity || k.city || "") === city).length,
+    rejected: stats.drops ?? {},
+    avoided: stats.avoided ?? 0,
+  };
+  if (pair.groundTruth && GROUND_TRUTH[pair.groundTruth]) {
+    const gt = GROUND_TRUTH[pair.groundTruth];
+    const hit = gt.filter((g) => matchesGroundTruth(g, kept));
+    out.groundTruth = {
+      inCity: { expected: gt.filter((g) => g.inCity).length, found: hit.filter((g) => g.inCity).length },
+      within30km: { expected: gt.filter((g) => g.within30km).length, found: hit.filter((g) => g.within30km).length },
+      missing: gt.filter((g) => !hit.includes(g)).map((g) => `${g.name} (${g.municipality})`),
+    };
+  }
+  return out;
+}
+
+/** Tableau avant / après du banc d'essai (pur : testable sans base). */
+export function summarizeBenchmark(pairs: BenchmarkPair[], tasks: { ord: number; status: string; stats: unknown; error?: string | null }[]) {
+  const rows = pairs.map((pair, i) => {
+    const side = (ord: number) => {
+      const t = tasks.find((x) => x.ord === ord);
+      return { status: t?.status ?? "PENDING", error: t?.error ?? null, ...(summarizeSide(t?.stats as TaskStats, pair) ?? {}) };
+    };
+    return {
+      label: pair.label,
+      city: pair.city,
+      keywords: pair.keywords,
+      addedTerms: pair.addedTerms ?? [],
+      expected: pair.expected ?? null,
+      before: pair.before ?? null,
+      avant: side(i * 2 + 1),
+      apres: side(i * 2),
+    };
+  });
+  const cost = rows.reduce((s, r) => s + (Number((r.apres as { cost?: number }).cost) || 0) + (Number((r.avant as { cost?: number }).cost) || 0), 0);
+  return { pairs: rows, totalCost: Math.round(cost * 100) / 100, pricePerResult: PRICE_PER_RESULT };
+}
+
+async function finalizeBenchmark(job: JobRow): Promise<Record<string, unknown>> {
+  const settings = job.settings as unknown as JobSettings;
+  const tasks = await prisma.discoveryTask.findMany({ where: { jobId: job.id }, orderBy: { ord: "asc" }, select: { ord: true, status: true, stats: true, error: true } });
+  const summary = summarizeBenchmark(settings.pairs ?? [], tasks);
+  const first = summary.pairs[0];
+  const gtA = (first?.apres as { groundTruth?: { inCity: { found: number; expected: number } } })?.groundTruth;
+  const gtB = (first?.avant as { groundTruth?: { inCity: { found: number; expected: number } } })?.groundTruth;
+  await logActivity({
+    workspaceId: job.workspaceId,
+    action: "discovery_benchmark_completed",
+    type: job.error ? "error" : "success",
+    title: "Banc d'essai de la découverte terminé",
+    details: gtA && gtB
+      ? `${first.label} : ${gtB.inCity.found} → ${gtA.inCity.found} des ${gtA.inCity.expected} entreprises de la liste de référence dans la ville. Coût : ${summary.totalCost.toFixed(2)} $ US`
+      : `Coût : ${summary.totalCost.toFixed(2)} $ US`,
+    metadata: { jobId: job.id, totalCost: summary.totalCost, error: job.error },
+  });
+  return { ...summary, error: job.error, finishedAt: new Date().toISOString() };
+}
+
+// ─── Ménage (au plus une fois par heure) ───
+
+async function cleanupOld(at: Date): Promise<void> {
+  const s = state();
+  if (at.getTime() - s.lastCleanup < 3600_000) return;
+  s.lastCleanup = at.getTime();
+  try {
+    await prisma.discoveryTask.updateMany({
+      where: { finishedAt: { lt: new Date(at.getTime() - RAW_KEEP_DAYS * 86400_000) } },
+      data: { raw: Prisma.DbNull },
+    });
+    await prisma.discoveryRejection.deleteMany({
+      where: { createdAt: { lt: new Date(at.getTime() - REJECTION_KEEP_DAYS * 86400_000) }, rescuedAt: null },
+    });
+  } catch (err) {
+    console.error("[discovery-queue] ménage en échec :", err instanceof Error ? err.message : err);
+  }
+}

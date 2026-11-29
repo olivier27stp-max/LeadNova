@@ -25,8 +25,10 @@ export async function addBatchToCampaignByAge(params: {
   campaignId: string;
   companyAge: string | null | undefined;
   userId?: string;
+  /** Prospects visés (découverte : nouveaux + déjà connus rattachés) ; sinon tout le lot */
+  prospectIds?: string[];
 }): Promise<{ matched: number; added: number } | null> {
-  const { workspaceId, batchId, campaignId, companyAge, userId } = params;
+  const { workspaceId, batchId, campaignId, companyAge, userId, prospectIds } = params;
   const campaign = await prisma.campaign.findFirst({ where: { id: campaignId, workspaceId }, select: { id: true } });
   if (!campaign) return null;
   const range = companyAge ? ageYearRange(companyAge, new Date().getFullYear()) : null;
@@ -34,7 +36,7 @@ export async function addBatchToCampaignByAge(params: {
     where: {
       workspaceId,
       archivedAt: null,
-      importBatchId: batchId,
+      ...(prospectIds ? { id: { in: prospectIds } } : { importBatchId: batchId }),
       ...(range ? { registrationYear: range, registrationSource: { not: "domaine" } } : {}),
     },
     select: { id: true },
@@ -70,9 +72,13 @@ export async function runAgeTargetingForBatch(params: {
   companyAge: string;
   onProgress?: (done: number, total: number) => void;
   isCancelled?: () => boolean;
+  prospectIds?: string[];
 }): Promise<{ matched: number; added: number; checked: number; errors: number } | null> {
-  const { workspaceId, batchId, campaignId, companyAge, onProgress, isCancelled } = params;
-  const pendingWhere = { workspaceId, archivedAt: null, registrationCheckedAt: null, importBatchId: batchId };
+  const { workspaceId, batchId, campaignId, companyAge, onProgress, isCancelled, prospectIds } = params;
+  const pendingWhere = {
+    workspaceId, archivedAt: null, registrationCheckedAt: null,
+    ...(prospectIds ? { id: { in: prospectIds } } : { importBatchId: batchId }),
+  };
   const total = await prisma.prospect.count({ where: pendingWhere });
   const attempted: string[] = [];
   let errors = 0;
@@ -114,6 +120,6 @@ export async function runAgeTargetingForBatch(params: {
     console.error("[age-targeting] ANTHROPIC_API_KEY manquante : années non cherchées");
   }
 
-  const res = await addBatchToCampaignByAge({ workspaceId, batchId, campaignId, companyAge });
+  const res = await addBatchToCampaignByAge({ workspaceId, batchId, campaignId, companyAge, prospectIds });
   return res ? { ...res, checked: attempted.length, errors } : null;
 }

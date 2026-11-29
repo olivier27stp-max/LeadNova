@@ -159,6 +159,8 @@ model Prospect {
   serviceSegment            String?   // residential | commercial | both
   reviewsCheckedAt          DateTime?
   reviewsSource             String?   // outscraper | google_places
+  googlePlaceId             String?   // identifiant Google Maps (dédoublonnage de la découverte)
+  searchCity                String?   // ville ciblée dont la recherche a trouvé l'entreprise (ex. Drummondville pour Saint-Nicéphore)
   reviewsSampleSize         Int?
   reviewsLast6m             Int?      // avis publiés dans les 6 derniers mois (dans l'échantillon)
   lastReviewAt              DateTime?
@@ -230,6 +232,7 @@ model Prospect {
   @@index([competitorCrm])
   @@index([registrationYear])
   @@index([registrationCheckedAt])
+  @@index([workspaceId, googlePlaceId])
   @@map("prospects")
 }
 
@@ -849,4 +852,112 @@ model EnrichmentJobItem {
   @@index([status, availableAt])
   @@index([jobId, status])
   @@map("enrichment_job_items")
+}
+
+// ─── Découverte : file de travail persistante (survit aux redémarrages et aux déploiements) ───
+model DiscoveryJob {
+  id           String    @id @default(cuid())
+  workspaceId  String
+  kind         String    @default("discover") // discover | benchmark
+  status       String    @default("RUNNING") // RUNNING | CANCELLING | FINALIZING | DONE | CANCELLED | FAILED
+  target       Int       @default(0)
+  campaignId   String?
+  batchId      String
+  industry     String?
+  settings     Json // ciblage figé au lancement (mots-clés, villes, recherches, mots bloqués…)
+  current      String? // ville en cours
+  phase        String? // étape en cours (« Recherches Google Maps… »)
+  foundCount   Int       @default(0)
+  newCount     Int       @default(0)
+  knownCount   Int       @default(0)
+  filteredOut  Int       @default(0)
+  error        String?
+  result       Json?
+  usageCounted Boolean   @default(false)
+  lockedUntil  DateTime? // bail de la finalisation (rattachement à la campagne)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  finishedAt   DateTime?
+  tasks        DiscoveryTask[]
+
+  @@index([workspaceId, createdAt])
+  @@index([status])
+  @@map("discovery_jobs")
+}
+
+model DiscoveryTask {
+  id          String    @id @default(cuid())
+  jobId       String
+  workspaceId String
+  city        String
+  ord         Int
+  config      String? // banc d'essai : avant | apres
+  status      String    @default("PENDING") // PENDING | RUNNING | DONE | FAILED | CANCELLED | SKIPPED
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now())
+  lockedUntil DateTime?
+  error       String?
+  raw         Json? // résultats Google Maps déjà payés (reprise sans repayer)
+  stats       Json?
+  newCount    Int       @default(0)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  finishedAt  DateTime?
+  job         DiscoveryJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, ord])
+  @@index([status, availableAt])
+  @@index([jobId, status])
+  @@map("discovery_tasks")
+}
+
+/** Mémoire des recherches Google Maps faites (écrite APRÈS l'enregistrement des résultats). */
+model DiscoveryQuery {
+  id          String   @id @default(cuid())
+  workspaceId String
+  queryKey    String
+  query       String
+  city        String?
+  lastRunAt   DateTime
+  received    Int      @default(0)
+  kept        Int      @default(0)
+  prospectIds Json? // prospects gardés grâce à cette recherche (réutilisés sans repayer)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([workspaceId, queryKey])
+  @@map("discovery_queries")
+}
+
+/** Prospects apportés par une découverte : nouveaux, déjà connus, ou réutilisés d'une recherche récente. */
+model DiscoveryJobProspect {
+  id          String   @id @default(cuid())
+  jobId       String
+  workspaceId String
+  prospectId  String
+  kind        String // NEW | KNOWN | REUSED
+  createdAt   DateTime @default(now())
+
+  @@unique([jobId, prospectId])
+  @@index([jobId])
+  @@map("discovery_job_prospects")
+}
+
+/** Entreprises écartées par les filtres, avec le motif (onglet « Rejetés », repêchables). */
+model DiscoveryRejection {
+  id          String    @id @default(cuid())
+  jobId       String
+  workspaceId String
+  companyName String
+  city        String?
+  stage       String
+  reason      String
+  data        Json
+  rescuedAt   DateTime?
+  prospectId  String?
+  createdAt   DateTime  @default(now())
+
+  @@index([jobId])
+  @@index([workspaceId, createdAt])
+  @@map("discovery_rejections")
 }

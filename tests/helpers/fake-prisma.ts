@@ -1,7 +1,8 @@
 /**
  * Faux client Prisma en mémoire pour les tests d'intégration (aucune base de données).
  * Couvre seulement ce que le code des réponses et de Slack utilise : where simples (égalité, in, notIn, lt, not,
- * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), contraintes uniques (erreur P2002).
+ * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), deleteMany, contraintes uniques
+ * (erreur P2002), valeurs par défaut du schéma. $executeRaw ne fait rien.
  */
 type Row = Record<string, unknown>;
 
@@ -13,12 +14,28 @@ const UNIQUES: Record<string, string[][]> = {
   inboundMessage: [["workspaceId", "messageId"]],
   emailAccount: [["workspaceId", "email"]],
   enrichmentJobItem: [["jobId", "prospectId"]],
+  prospect: [["workspaceId", "companyName", "city"]],
+  campaignContact: [["campaignId", "prospectId"]],
+  discoveryTask: [["jobId", "ord"]],
+  discoveryQuery: [["workspaceId", "queryKey"]],
+  discoveryJobProspect: [["jobId", "prospectId"]],
+};
+
+/** Valeurs par défaut du schéma (create / createMany) */
+const DEFAULTS: Record<string, () => Row> = {
+  slackNotification: () => ({ status: "PENDING", attempts: 0 }),
+  enrichmentJobItem: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0) }),
+  prospect: () => ({ status: "NEW", archivedAt: null }),
+  discoveryJob: () => ({ kind: "discover", status: "RUNNING", target: 0, foundCount: 0, newCount: 0, knownCount: 0, filteredOut: 0, usageCounted: false, error: null, lockedUntil: null, finishedAt: null }),
+  discoveryTask: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0), lockedUntil: null, raw: null, newCount: 0, config: null }),
+  discoveryRejection: () => ({ rescuedAt: null, prospectId: null }),
 };
 
 const COMPOUND: Record<string, string[]> = {
   workspaceId_userId: ["workspaceId", "userId"],
   workspaceId_email: ["workspaceId", "email"],
   workspaceId_dedupeKey: ["workspaceId", "dedupeKey"],
+  workspaceId_queryKey: ["workspaceId", "queryKey"],
 };
 
 let seq = 0;
@@ -32,9 +49,10 @@ export function createFakePrisma() {
       const c = cond as Record<string, unknown>;
       if ("in" in c && !(c.in as unknown[]).includes(v)) return false;
       if ("notIn" in c && (c.notIn as unknown[]).includes(v)) return false;
-      if ("lt" in c && !((v as Date) < (c.lt as Date))) return false;
-      if ("gte" in c && !((v as Date) >= (c.gte as Date))) return false;
-      if ("lte" in c && !((v as Date) <= (c.lte as Date))) return false;
+      // Comme en SQL : NULL n'est ni plus petit ni plus grand que rien
+      if ("lt" in c && (v == null || !((v as Date) < (c.lt as Date)))) return false;
+      if ("gte" in c && (v == null || !((v as Date) >= (c.gte as Date)))) return false;
+      if ("lte" in c && (v == null || !((v as Date) <= (c.lte as Date)))) return false;
       if ("not" in c && (v ?? null) === c.not) return false;
       if ("startsWith" in c && !(typeof v === "string" && v.startsWith(c.startsWith as string))) return false;
       return true;
@@ -90,16 +108,7 @@ export function createFakePrisma() {
       findFirst: async (args: { where?: Row; orderBy?: Row } = {}) => (await findMany(args))[0] ?? null,
       findUnique: async (args: { where: Row }) => t(name).find((r) => match(name, r, args.where)) ?? null,
       create: async ({ data }: { data: Row }) => {
-        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...data };
-        if (name === "slackNotification") {
-          row.status ??= "PENDING";
-          row.attempts ??= 0;
-        }
-        if (name === "enrichmentJobItem") {
-          row.status ??= "PENDING";
-          row.attempts ??= 0;
-          row.availableAt ??= new Date(0);
-        }
+        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...data };
         checkUnique(name, row);
         t(name).push(row);
         return row;
@@ -107,12 +116,7 @@ export function createFakePrisma() {
       createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates?: boolean }) => {
         let count = 0;
         for (const d of data) {
-          const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...d };
-          if (name === "enrichmentJobItem") {
-            row.status ??= "PENDING";
-            row.attempts ??= 0;
-            row.availableAt ??= new Date(0);
-          }
+          const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...d };
           try {
             checkUnique(name, row);
           } catch (e) {
@@ -150,6 +154,12 @@ export function createFakePrisma() {
         const i = t(name).findIndex((r) => match(name, r, where));
         return t(name).splice(i, 1)[0];
       },
+      deleteMany: async ({ where }: { where?: Row } = {}) => {
+        const keep = t(name).filter((r) => !match(name, r, where));
+        const count = t(name).length - keep.length;
+        tables[name] = keep;
+        return { count };
+      },
     };
   }
 
@@ -157,6 +167,7 @@ export function createFakePrisma() {
     get(_target, prop: string) {
       if (prop === "_tables") return tables;
       if (prop === "then") return undefined;
+      if (prop === "$executeRaw") return async () => 0;
       return model(prop);
     },
   });

@@ -78,6 +78,7 @@ interface ContactProspect {
   companyName: string;
   email: string | null;
   city: string | null;
+  searchCity?: string | null;
   status: string;
   contactType: string;
   leadScore: number;
@@ -618,8 +619,9 @@ export default function CampaignDetailPage() {
   const availableCities = useMemo(() => {
     const seen = new Map<string, string>();
     for (const c of contacts) {
-      const city = c.city?.trim();
-      if (city) {
+      for (const v of [c.searchCity, c.city]) {
+        const city = v?.trim();
+        if (!city) continue;
         const key = city.toLowerCase().normalize("NFC");
         if (!seen.has(key)) seen.set(key, city);
       }
@@ -630,7 +632,9 @@ export default function CampaignDetailPage() {
   // Filter contacts by city (client-side, instant)
   const displayContacts = useMemo(() => {
     if (!cityFilter) return contacts;
-    return contacts.filter((c) => c.city?.trim().toLowerCase() === cityFilter.trim().toLowerCase());
+    // Ville ciblée OU municipalité : Saint-Nicéphore apparaît sous Drummondville
+    const wanted = cityFilter.trim().toLowerCase();
+    return contacts.filter((c) => c.city?.trim().toLowerCase() === wanted || c.searchCity?.trim().toLowerCase() === wanted);
   }, [contacts, cityFilter]);
 
   // ─── Handlers ───────────────────────────────────────

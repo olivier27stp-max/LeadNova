@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef, memo, useMemo, useTransition, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { ArrowUpDown, ArrowDown, ArrowUp } from "lucide-react";
+import { DiscoveryRejections } from "@/components/DiscoveryRejections";
 import { CityDropdown } from "@/components/ui/city-dropdown";
 import JobProgressBar from "@/components/prospects/JobProgressBar";
 import ProspectInsights from "@/components/prospects/ProspectInsights";
@@ -16,6 +17,8 @@ interface ProspectListItem {
   id: string;
   companyName: string;
   city: string | null;
+  /** Ville ciblée de rattachement (Saint-Nicéphore → Drummondville) */
+  searchCity?: string | null;
   email: string | null;
   phone: string | null;
   website: string | null;
@@ -494,7 +497,9 @@ export default function ProspectsPage() {
     startedAt: number;
     totalCities: number;
     completedCities: number;
+    error?: string;
   } | null>(null);
+  const [showRejections, setShowRejections] = useState(false);
   // Enrichment state from global context (persists across navigation)
   const { enrichProgress, isRunning: isEnrichRunning, startPolling: startEnrichPolling, stopEnrichment, dismiss: dismissEnrich, setOptimisticProgress: setEnrichProgress } = useEnrichment();
 
@@ -736,8 +741,9 @@ export default function ProspectsPage() {
   const availableCities = useMemo(() => {
     const seen = new Map<string, string>();
     for (const p of prospects) {
-      const city = p.city?.trim();
-      if (city) {
+      for (const c of [p.searchCity, p.city]) {
+        const city = c?.trim();
+        if (!city) continue;
         const key = city.toLowerCase().normalize("NFC");
         if (!seen.has(key)) seen.set(key, city);
       }
@@ -758,7 +764,11 @@ export default function ProspectsPage() {
       const dir = sortOrder === "asc" ? 1 : -1;
       result = [...result].sort((a, b) => ((a.engagement?.score ?? 0) - (b.engagement?.score ?? 0)) * dir || (b.conversion?.score ?? 0) - (a.conversion?.score ?? 0));
     }
-    if (cityFilter) result = result.filter((p) => p.city?.trim().toLowerCase() === cityFilter.trim().toLowerCase());
+    // Ville ciblée OU municipalité : Saint-Nicéphore apparaît sous Drummondville
+    if (cityFilter) {
+      const wanted = cityFilter.trim().toLowerCase();
+      result = result.filter((p) => p.city?.trim().toLowerCase() === wanted || p.searchCity?.trim().toLowerCase() === wanted);
+    }
     const q = searchQuery.toLowerCase();
     if (!q) return result;
     // Normalize phone search: strip non-digit chars for comparison
@@ -939,6 +949,7 @@ export default function ProspectsPage() {
             startedAt: data.startedAt || Date.now(),
             totalCities: data.totalCities || 1,
             completedCities: data.completedCities || 0,
+            error: data.error,
           });
           stopProgressPolling();
         } else if (data.status === "idle") {
@@ -1017,7 +1028,7 @@ export default function ProspectsPage() {
       // La recherche tourne en arrière-plan sur le serveur : attendre sa fin et lire le résultat
       let data: {
         total?: number; found?: number; new?: number; filteredOut?: number; rounds?: number; cancelled?: boolean; addedToCampaign?: number; ageMatched?: number | null;
-        batchId?: string | null; companyAge?: string | null; diagnostics?: unknown;
+        batchId?: string | null; companyAge?: string | null; diagnostics?: unknown; known?: number; reused?: number; attachedKnown?: number; rejected?: number;
       } = {};
       for (;;) {
         await new Promise((r) => setTimeout(r, 2000));
@@ -1042,28 +1053,29 @@ export default function ProspectsPage() {
       // Auto-clear progress after 5 seconds
       setTimeout(() => setDiscoverProgress(null), 5000);
       // 0 nouveau prospect : dire pourquoi au lieu d'un « terminé » muet
-      if (!data.cancelled && (data.new || 0) === 0) {
+      if (!data.cancelled && (data.new || 0) === 0 && !data.attachedKnown) {
         const diag = data.diagnostics as { queriesAttempted?: number; queriesFailed?: number; queriesSkipped?: number; errors?: string[] } | undefined;
         const found = data.total || data.found || 0;
         alert(
           found === 0 && !diag?.queriesAttempted && diag?.queriesSkipped
             ? `Aucune nouvelle recherche à faire : les ${diag.queriesSkipped} recherches de ton Ciblage ont déjà été faites il y a moins de 30 jours. Ajoute des villes ou des mots-clés, ou clique « Refaire toutes les recherches » dans Paramètres → Ciblage.`
             : found > 0
-            ? `Aucun nouveau prospect : les ${found} résultat(s) trouvés sont déjà dans ta liste ou ont été exclus par le Ciblage (mots bloqués, nombre d'avis).`
+            ? `Aucun nouveau prospect : les ${found} résultat(s) trouvés sont déjà dans ta liste${data.known ? ` (${data.known} déjà connus)` : ""} ou ont été exclus par le Ciblage${data.rejected ? ` (${data.rejected} rejetés : bouton « Voir les entreprises rejetées »)` : ""}.`
             : diag?.queriesFailed
               ? `Aucun résultat : ${diag.queriesFailed}/${diag.queriesAttempted ?? "?"} recherche(s) ont échoué.\n${diag.errors?.[0] ?? ""}`
               : `Aucun résultat sur Google Maps (${diag?.queriesAttempted ?? 0} recherche(s)). Vérifie dans Paramètres → Ciblage que chaque ville et chaque mot-clé est une entrée séparée.`
         );
       }
       // Le serveur a déjà ajouté les nouveaux prospects à la campagne (ciblage par âge compris) : on le dit
-      if (discoverCampaignId && (data.new || 0) > 0) {
+      if (discoverCampaignId && ((data.new || 0) > 0 || (data.attachedKnown || 0) > 0)) {
         const added = Number(data.addedToCampaign) || 0;
+        const knownNote = data.attachedKnown ? ` (dont ${data.attachedKnown} déjà dans ta liste, jamais contactés ni dans une autre campagne)` : "";
         const name = campaigns.find((c) => c.id === discoverCampaignId);
         const label = name ? `#${name.number} — ${name.name}` : "la campagne";
         alert(
           data.companyAge && data.ageMatched != null
             ? `Ciblage par âge : ${data.ageMatched} des ${data.new} nouveaux prospects ont l'âge voulu ; ${added} ajouté(s) à ${label}. Les autres restent dans Prospects (filtre « Âge »).`
-            : `${added} nouveau(x) prospect(s) ajouté(s) à ${label}.`
+            : `${added} prospect(s) ajouté(s) à ${label}${knownNote}.`
         );
       }
     } catch (error) {
@@ -2420,6 +2432,12 @@ export default function ProspectsPage() {
             </div>
             <div className="p-5 border-t border-border flex gap-3 justify-end">
               <button
+                onClick={() => { setShowDiscoverConfirm(false); setShowRejections(true); }}
+                className="mr-auto px-3 py-2 rounded-md text-sm text-foreground-secondary hover:bg-background-subtle"
+              >
+                Rejetés de la dernière découverte
+              </button>
+              <button
                 onClick={() => setShowDiscoverConfirm(false)}
                 className="px-4 py-2 rounded-md text-sm font-medium text-foreground-secondary hover:bg-background-subtle"
               >
@@ -2593,7 +2611,7 @@ export default function ProspectsPage() {
             totalSteps: discoverProgress.totalCities,
             stepUnit: t("prospects", "city"),
             secondaryLabel: `${discoverProgress.found} ${t("prospects", "found")}, ${discoverProgress.newCount} ${t("prospects", "newOnes")}${discoverProgress.filteredOut ? `, ${discoverProgress.filteredOut} non pertinents` : ""}${discoverProgress.filterPhase ? ` — ${discoverProgress.filterPhase}` : ""}${discoverProgress.round > 1 ? ` (round ${discoverProgress.round})` : ""}`,
-            error: discoverProgress.status === "error" ? t("prospects", "errorDuringSearch") : undefined,
+            error: discoverProgress.status === "error" ? discoverProgress.error || t("prospects", "errorDuringSearch") : undefined,
           }}
           onStop={async () => {
             try { await fetch("/api/prospects/discover", { method: "DELETE" }); } catch {}
@@ -2601,6 +2619,14 @@ export default function ProspectsPage() {
           onDismiss={() => setDiscoverProgress(null)}
         />
       )}
+      {discoverProgress && discoverProgress.status !== "running" && discoverProgress.filteredOut > 0 && (
+        <div className="-mt-2 mb-3 flex justify-end">
+          <button onClick={() => setShowRejections(true)} className="text-xs text-foreground-secondary hover:text-foreground underline">
+            Voir les {discoverProgress.filteredOut} entreprises rejetées par les filtres
+          </button>
+        </div>
+      )}
+      {showRejections && <DiscoveryRejections onClose={() => setShowRejections(false)} onRescued={() => fetchProspects()} />}
 
       {/* Enrich progress */}
       {enrichProgress && (() => {
