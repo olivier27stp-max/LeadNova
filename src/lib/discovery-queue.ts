@@ -388,10 +388,17 @@ async function claimNext(at: Date): Promise<ClaimedTask | null> {
       continue;
     }
     const attempts = (cand.attempts ?? 0) + 1; // lu avant la mise à jour
-    const won = await prisma.discoveryTask.updateMany({
-      where: { id: cand.id, status: "PENDING" },
-      data: { status: "RUNNING", attempts: { increment: 1 }, lockedUntil: new Date(at.getTime() + TASK_LEASE_MS) },
-    });
+    let won: { count: number };
+    try {
+      won = await prisma.discoveryTask.updateMany({
+        where: { id: cand.id, status: "PENDING" },
+        data: { status: "RUNNING", attempts: { increment: 1 }, lockedUntil: new Date(at.getTime() + TASK_LEASE_MS) },
+      });
+    } catch (err) {
+      // Index unique (une seule ville en cours par travail) : un autre serveur vient d'en prendre une → travail suivant
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") continue;
+      throw err;
+    }
     if (won.count === 1) {
       return { id: cand.id, jobId: cand.jobId, workspaceId: cand.workspaceId, city: cand.city, ord: cand.ord, config: cand.config, attempts, raw: cand.raw };
     }
@@ -446,6 +453,24 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
     return chain;
   };
   const isCancelled = () => stopRequested || s.cancelled.has(job.id);
+  // Juste avant chaque recherche payée : état relu en base (« Arrêter » cliqué sur un autre serveur), dans la même
+  // file que les autres écritures (une requête à la fois) ; les recherches d'une même vague partagent la relecture
+  let checking: Promise<boolean> | null = null;
+  const stillRunning = (): Promise<boolean> => {
+    if (isCancelled()) return Promise.resolve(false);
+    if (checking) return checking;
+    const p = chain.then(async () => {
+      try {
+        const j = await prisma.discoveryJob.findUnique({ where: { id: job.id }, select: { status: true } });
+        if (!j || j.status !== "RUNNING") stopRequested = true;
+      } catch { /* base injoignable : la recherche part, l'arrêt sera vu à l'étape suivante */ }
+      checking = null;
+      return !isCancelled();
+    });
+    checking = p;
+    chain = p.then(() => {});
+    return p;
+  };
   // Résultats payés gardés après chaque vague de recherches (un redémarrage en pleine ville ne les repaie pas)
   let prevRecords = 0;
   // Reprise : la recherche rejouée peut ne pas redemander toutes les pages déjà payées (ordre d'arrivée différent,
@@ -492,6 +517,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
           targetCities: [pair.city],
           plan: before ? LEGACY_PLAN : ECONOMIC_PLAN,
           isCancelled,
+          stillRunning,
           onPhase,
           onCheckpoint,
           ignoreExisting: true,
@@ -505,6 +531,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
           plan: settings.plan,
           industry: job.industry ?? undefined,
           isCancelled,
+          stillRunning,
           onPhase,
           onCheckpoint,
           memory: await loadQueryMemory(job.workspaceId, now()),
@@ -814,31 +841,33 @@ export async function eligibleKnown(workspaceId: string, campaignId: string, ids
   return free.map((p) => p.id).filter((id) => !elsewhere.has(id));
 }
 
+/**
+ * Compteur mensuel : une seule écriture en base qui ne touche QUE subscription.discoveriesUsedThisMonth et
+ * currentPeriodStart (avant : tout le JSON des paramètres relu puis réécrit, et un enregistrement des Paramètres
+ * fait au même moment était perdu). Nouveau mois (AAAA-MM, UTC) : le compteur repart de zéro.
+ */
 async function incrementDiscoveryUsage(workspaceId: string, count: number) {
   try {
-    const row = await prisma.appSettings.findFirst({ where: { workspaceId }, select: { id: true, data: true } });
-    if (!row) return;
-    const data = (row.data as Record<string, unknown>) || {};
-    const sub = (data.subscription as Record<string, unknown>) || {};
-    const periodStartVal = sub.currentPeriodStart as string | undefined;
-    const nowDate = new Date();
-    const pDate = periodStartVal ? new Date(periodStartVal) : null;
-    const newMonth = !pDate || pDate.getMonth() !== nowDate.getMonth() || pDate.getFullYear() !== nowDate.getFullYear();
-    const prevUsed = newMonth ? 0 : ((sub.discoveriesUsedThisMonth as number) || 0);
-    await prisma.appSettings.update({
-      where: { id: row.id },
-      data: {
-        data: json({
-          ...data,
-          subscription: {
-            ...sub,
-            discoveriesUsedThisMonth: prevUsed + count,
-            currentPeriodStart: newMonth ? nowDate.toISOString() : (periodStartVal || nowDate.toISOString()),
-          },
-        }),
-      },
-    });
-  } catch { /* compteur indicatif */ }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const month = nowIso.slice(0, 7);
+    await prisma.$executeRaw`
+      UPDATE "app_settings" SET
+        "data" = jsonb_set(
+          COALESCE("data", '{}'::jsonb), '{subscription}',
+          COALESCE("data"->'subscription', '{}'::jsonb) || CASE
+            WHEN COALESCE(substring("data"->'subscription'->>'currentPeriodStart' from 1 for 7), '') = ${month}
+              THEN jsonb_build_object('discoveriesUsedThisMonth',
+                CASE WHEN ("data"->'subscription'->>'discoveriesUsedThisMonth') ~ '^[0-9]+(\.[0-9]+)?$'
+                  THEN floor(("data"->'subscription'->>'discoveriesUsedThisMonth')::numeric)::int ELSE 0 END + ${count}::int)
+            ELSE jsonb_build_object('discoveriesUsedThisMonth', ${count}::int, 'currentPeriodStart', ${nowIso}::text)
+          END
+        ),
+        "updatedAt" = NOW()
+      WHERE "workspaceId" = ${workspaceId}`;
+  } catch (err) {
+    console.error("[discovery-queue] compteur mensuel non mis à jour :", err instanceof Error ? err.message : err); // compteur indicatif
+  }
 }
 
 async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Record<string, unknown>> {
@@ -885,6 +914,7 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Recor
       if (ids.length) {
         if (settings.companyAge) {
           await prisma.discoveryJob.update({ where: { id: job.id }, data: { phase: `Recherche de l'année de ${ids.length} prospect(s)…` } });
+          let stopAge = false;
           const res = await runAgeTargetingForBatch({
             workspaceId: job.workspaceId,
             batchId: job.batchId,
@@ -892,7 +922,16 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Recor
             companyAge: settings.companyAge,
             prospectIds: ids,
             // Arrêt demandé : pas de nouvelle recherche d'année, seulement les âges déjà connus
-            isCancelled: () => cancelled || job.cancelRequested || state().cancelled.has(job.id),
+            isCancelled: () => cancelled || job.cancelRequested || stopAge || state().cancelled.has(job.id),
+            // Après chaque lot (recherches d'année parfois longues) : bail de la finalisation prolongé (un autre serveur
+            // ne la recommence pas) et « Arrêter » cliqué sur un autre serveur relu en base
+            onProgress: async () => {
+              try {
+                const j = await prisma.discoveryJob.findUnique({ where: { id: job.id }, select: { cancelRequested: true } });
+                if (j?.cancelRequested) stopAge = true;
+                await prisma.discoveryJob.updateMany({ where: { id: job.id, status: "FINALIZING" }, data: { lockedUntil: new Date(Date.now() + FINALIZE_LEASE_MS) } });
+              } catch { /* nouvel essai au prochain lot */ }
+            },
           });
           addedToCampaign = res?.added ?? 0;
           ageMatched = res?.matched ?? null;

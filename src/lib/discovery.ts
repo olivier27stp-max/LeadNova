@@ -716,6 +716,8 @@ export interface CityContext {
   plan: SearchPlan;
   industry?: string;
   isCancelled: () => boolean;
+  /** Relu en base juste avant chaque recherche payée : false = « Arrêter » (cliqué sur n'importe quel serveur) */
+  stillRunning?: () => Promise<boolean>;
   onPhase?: (phase: string) => Promise<void> | void;
   /** Mémoire des recherches ; absente = tout chercher (banc d'essai) */
   memory?: QueryMemory;
@@ -819,9 +821,11 @@ function findExisting(idx: ExistingIndex, r: SearchResult): Existing | null {
  * un téléphone ou un site partagé ne suffit pas (deux entreprises d'un même propriétaire restent distinctes).
  * Un prospect actif passe avant un archivé.
  */
+/** « equals » insensible à la casse = ILIKE en Postgres : % _ et \ échappés pour comparer le texte tel quel. */
+export const likeLiteral = (t: string) => t.replace(/[\\%_]/g, (c) => "\\" + c);
+
 export async function findExistingProspect(workspaceId: string, r: SearchResult): Promise<Existing | null> {
-  // « equals » insensible à la casse = ILIKE en Postgres : % _ et \ échappés pour comparer le texte tel quel
-  const literal = (t: string) => t.replace(/[\\%_]/g, (c) => "\\" + c);
+  const literal = likeLiteral;
   const city = (r.city || "").trim();
   const or: Prisma.ProspectWhereInput[] = [{
     companyName: { equals: literal(r.companyName.trim()), mode: "insensitive" },
@@ -973,12 +977,15 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
     const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
     if (hit) return { rs: hit.map((r) => ({ ...r })), cached: true };
     for (let attempt = 1; attempt <= 2; attempt++) {
-      // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris)
+      // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris), même cliqué sur un autre serveur
       if (stopAll || ctx.isCancelled()) { stopAll = true; return null; }
+      if (ctx.stillRunning && !(await ctx.stillRunning())) { stopAll = true; return null; }
+      if (stopAll) return null; // refus de crédits d'une recherche voisine pendant la vérification
       try {
-        return { rs: await untilCancelled(searchPlaces(q.query, q.locality, ctx.settings.region, page), ctx.isCancelled), cached: false };
+        // Recherche déjà envoyée = déjà payée : sa réponse est attendue et gardée même si « Arrêter » arrive entre-temps
+        // (seuls les envois suivants sont refusés)
+        return { rs: await searchPlaces(q.query, q.locality, ctx.settings.region, page), cached: false };
       } catch (error) {
-        if (error instanceof CancelledError) { stopAll = true; return null; }
         if (error instanceof DiscoveryQuotaError) { out.quotaError = error.message; stopAll = true; return null; }
         const message = error instanceof Error ? error.message : String(error);
         // Nouvel essai seulement quand la recherche n'a sûrement pas été faite (limite 429, passerelle, réseau).

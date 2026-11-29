@@ -114,6 +114,15 @@ export async function enqueueEnrichment(o: { workspaceId: string; prospectIds: s
       });
     }
     added = fresh.length + redo.length;
+    if (added) {
+      // Terminé entre-temps par une autre boucle ou un autre serveur : rouvert, les prospects ajoutés ne restent pas en plan
+      await prisma.enrichmentJob.updateMany({ where: { id: jobId, status: "DONE" }, data: { status: "RUNNING", finishedAt: null } });
+      // Arrêté entre-temps : l'ajout est annulé lui aussi (jamais « en attente » dans un travail arrêté)
+      await prisma.enrichmentJobItem.updateMany({
+        where: { jobId, prospectId: { in: [...fresh, ...redo] }, status: "PENDING", job: { status: "CANCELLED" } },
+        data: { status: "CANCELLED", finishedAt: new Date() },
+      });
+    }
   } else {
     const job = await prisma.enrichmentJob.create({ data: { workspaceId: o.workspaceId, kind, status: "RUNNING" } });
     jobId = job.id;
@@ -210,9 +219,24 @@ export async function runWorker(opts: { now?: () => Date } = {}): Promise<void> 
   await recoverStaleItems(now());
   const loops: Promise<void>[] = [];
   for (let i = 0; i < concurrency(); i++) loops.push(workerLoop(now));
+  // « Arrêter » cliqué sur un autre serveur : relu en base toutes les 5 s (une seule lecture à la fois), sinon le
+  // prospect en cours ici continuait jusqu'au bout
+  let reading = false;
+  const watch = setInterval(() => {
+    if (reading) return;
+    reading = true;
+    prisma.enrichmentJob.findMany({ where: { status: "CANCELLING" }, select: { id: true } })
+      .then((rows) => { for (const r of rows) state().cancelled.add(r.id); })
+      .catch(() => { /* relu au prochain tour */ })
+      .finally(() => { reading = false; });
+  }, 5000);
   // Chaque boucle fait ses requêtes à la base l'une après l'autre ; seules les boucles tournent en parallèle
   // (l'essentiel du temps est passé à attendre les sites web, pas la base).
-  for (const l of loops) await l;
+  try {
+    for (const l of loops) await l;
+  } finally {
+    clearInterval(watch);
+  }
   await finalizeAll();
 }
 
@@ -317,16 +341,20 @@ export async function recoverStaleItems(at: Date = new Date()): Promise<number> 
 export async function finalizeJob(jobId: string): Promise<void> {
   const job = await prisma.enrichmentJob.findUnique({ where: { id: jobId } });
   if (!job || (job.status !== "RUNNING" && job.status !== "CANCELLING")) return;
-  const pending = await prisma.enrichmentJobItem.count({ where: { jobId, status: "PENDING" } });
-  const running = await prisma.enrichmentJobItem.count({ where: { jobId, status: "RUNNING" } });
-  if (running > 0 || (job.status === "RUNNING" && pending > 0)) return;
 
+  // « Plus rien à faire » vérifié DANS l'écriture (une seule lecture cohérente) : avant, deux comptages séparés
+  // (en attente, puis en cours) manquaient un prospect remis dans la file entre les deux (nouvel essai, reprise)
+  // et le travail se terminait en le laissant « en attente » pour toujours
   const cancelled = job.status === "CANCELLING";
   const done = await prisma.enrichmentJob.updateMany({
-    where: { id: jobId, status: job.status },
+    where: { id: jobId, status: job.status, items: { none: { status: { in: cancelled ? ["RUNNING"] : ["PENDING", "RUNNING"] } } } },
     data: { status: cancelled ? "CANCELLED" : "DONE", finishedAt: new Date(), current: null },
   });
-  if (done.count === 0) return; // déjà terminé par une autre boucle
+  if (done.count === 0) return; // encore du travail, ou déjà terminé par une autre boucle
+  // Arrêt : un prospect remis dans la file juste avant (nouvel essai) est annulé, jamais « en attente » pour toujours
+  if (cancelled) {
+    await prisma.enrichmentJobItem.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", finishedAt: new Date() } });
+  }
   state().cancelled.delete(jobId);
 
   const enriched = await prisma.enrichmentJobItem.count({ where: { jobId, status: "ENRICHED" } });

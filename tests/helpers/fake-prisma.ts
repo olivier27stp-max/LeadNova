@@ -44,6 +44,15 @@ const DEFAULTS: Record<string, () => Row> = {
 };
 
 const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
+/** Relations simulées : liste (job → ses lignes) et vers un (ligne → son job) */
+const LIST_RELATIONS: Record<string, Record<string, [string, string]>> = {
+  enrichmentJob: { items: ["enrichmentJobItem", "jobId"] },
+  discoveryJob: { tasks: ["discoveryTask", "jobId"] },
+};
+const ONE_RELATIONS: Record<string, Record<string, [string, string]>> = {
+  enrichmentJobItem: { job: ["enrichmentJob", "jobId"] },
+  discoveryTask: { job: ["discoveryJob", "jobId"] },
+};
 
 /** Motif ILIKE de Postgres → expression régulière */
 function ilike(pattern: string): RegExp {
@@ -103,6 +112,17 @@ export function createFakePrisma() {
         if (!(cond as Row[]).some((sub) => match(model, row, sub))) return false;
       } else if (COMPOUND[k]) {
         for (const f of COMPOUND[k]) if (!matchValue(row[f], (cond as Row)[f])) return false;
+      } else if (LIST_RELATIONS[model]?.[k]) {
+        const [rel, fk] = LIST_RELATIONS[model][k];
+        const rows = t(rel).filter((x) => x[fk] === row.id);
+        const c = cond as { none?: Row; some?: Row; every?: Row };
+        if (c.none && rows.some((x) => match(rel, x, c.none))) return false;
+        if (c.some && !rows.some((x) => match(rel, x, c.some))) return false;
+        if (c.every && !rows.every((x) => match(rel, x, c.every))) return false;
+      } else if (ONE_RELATIONS[model]?.[k]) {
+        const [rel, fk] = ONE_RELATIONS[model][k];
+        const target = t(rel).find((x) => x.id === row[fk]);
+        if (!target || !match(rel, target, cond as Row)) return false;
       } else if (k === "prospect" && model !== "prospect") {
         const p = t("prospect").find((x) => x.id === row.prospectId);
         if (!p || !match("prospect", p, cond as Row)) return false;
@@ -124,6 +144,11 @@ export function createFakePrisma() {
       const clash = t(model).find((x) => x !== ignore && x.workspaceId === row.workspaceId && ACTIVE_JOB.includes(x.status as string));
       if (clash) throw uniqueError(["workspaceId"]);
     }
+    // Index unique partiel : une seule ville en cours par travail de découverte
+    if (model === "discoveryTask" && row.status === "RUNNING") {
+      const clash = t(model).find((x) => x !== ignore && x.jobId === row.jobId && x.status === "RUNNING");
+      if (clash) throw uniqueError(["jobId"]);
+    }
   }
 
   /** Panne simulée : `_failures["discoveryQuery.findMany"] = new Error(...)` fait échouer cet appel (jusqu'à suppression). */
@@ -131,10 +156,14 @@ export function createFakePrisma() {
   /** Panne d'un seul appel : `_failOnce["discoveryTask.findMany"] = new Error(...)` */
   const failOnce: Record<string, Error | undefined> = {};
   // Sans « async » ajouté : même enchaînement de micro-tâches que sans le garde (les tests de concurrence en dépendent)
+  /** Tests de concurrence : `_after["enrichmentJobItem.count"] = (args) => …` s'exécute juste après cet appel */
+  const after: Record<string, ((args: unknown) => void) | undefined> = {};
   const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
     const once = failOnce[key];
     if (once) { delete failOnce[key]; return Promise.reject(once); }
-    return failures[key] ? Promise.reject(failures[key]) : fn(...a);
+    if (failures[key]) return Promise.reject(failures[key]);
+    const hook = after[key];
+    return hook ? fn(...a).then((r) => { hook(a[0]); return r; }) : fn(...a);
   };
 
   function model(name: string) {
@@ -157,6 +186,19 @@ export function createFakePrisma() {
         else row[k] = v;
       }
       row.updatedAt = new Date();
+    };
+    // Comme Postgres : une mise à jour qui viole un index unique échoue en entier (rien n'est modifié)
+    const applyChecked = (rows: Row[], data: Row) => {
+      const backup = rows.map((r) => ({ ...r }));
+      try {
+        for (const r of rows) {
+          applyData(r, data);
+          checkUnique(name, r, r);
+        }
+      } catch (e) {
+        rows.forEach((r, i) => { for (const k of Object.keys(r)) delete r[k]; Object.assign(r, backup[i]); });
+        throw e;
+      }
     };
     const api = {
       findMany,
@@ -187,12 +229,12 @@ export function createFakePrisma() {
       update: async ({ where, data }: { where: Row; data: Row }) => {
         const row = t(name).find((r) => match(name, r, where));
         if (!row) throw new Error(`${name}.update : introuvable`);
-        applyData(row, data);
+        applyChecked([row], data);
         return row;
       },
       updateMany: async ({ where, data }: { where: Row; data: Row }) => {
         const rows = t(name).filter((r) => match(name, r, where));
-        rows.forEach((r) => applyData(r, data));
+        applyChecked(rows, data);
         return { count: rows.length };
       },
       upsert: async ({ where, update, create }: { where: Row; update: Row; create: Row }) => {
@@ -229,12 +271,13 @@ export function createFakePrisma() {
       if (prop === "_tables") return tables;
       if (prop === "_failures") return failures;
       if (prop === "_failOnce") return failOnce;
+      if (prop === "_after") return after;
       if (prop === "then") return undefined;
       if (prop === "$executeRaw") return async () => 0;
       return model(prop);
     },
   });
-  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined> };
+  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined>; _after: Record<string, ((args: unknown) => void) | undefined> };
 }
 
 /** Installe le faux client : le proxy de src/lib/db.ts lit globalThis.prisma au premier accès. */

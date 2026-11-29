@@ -70,7 +70,8 @@ export async function runAgeTargetingForBatch(params: {
   batchId: string;
   campaignId: string;
   companyAge: string;
-  onProgress?: (done: number, total: number) => void;
+  /** Attendu avant le lot suivant (une écriture à la fois) */
+  onProgress?: (done: number, total: number) => void | Promise<void>;
   isCancelled?: () => boolean;
   prospectIds?: string[];
 }): Promise<{ matched: number; added: number; checked: number; errors: number } | null> {
@@ -114,7 +115,7 @@ export async function runAgeTargetingForBatch(params: {
         if (r.status === "error") errors++;
         await saveRegistration(id, r);
       }
-      onProgress?.(attempted.length, total);
+      await onProgress?.(attempted.length, total);
     }
   } else {
     console.error("[age-targeting] ANTHROPIC_API_KEY manquante : années non cherchées");
