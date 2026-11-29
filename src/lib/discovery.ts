@@ -727,6 +727,8 @@ export interface CityContext {
   wantNew?: number;
   /** Sauvegarde des recherches déjà payées après chaque vague (un redémarrage ne les repaie pas) */
   onCheckpoint?: (partial: CitySearch) => Promise<void>;
+  /** Reprise : recherches déjà finies avant la coupure (pas une page payée de plus pour elles) */
+  finishedQueries?: Set<string>;
 }
 
 export interface QueryStat {
@@ -970,8 +972,9 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const fetchPage = async (q: PlannedQuery, page: SearchPage = {}): Promise<{ rs: SearchResult[]; cached: boolean } | null> => {
     const hit = ctx.pageCache?.get(pageKey(q.query, page.skip ?? 0));
     if (hit) return { rs: hit.map((r) => ({ ...r })), cached: true };
-    if (stopAll || ctx.isCancelled()) { stopAll = true; return null; } // aucune recherche payée après « Arrêter »
     for (let attempt = 1; attempt <= 2; attempt++) {
+      // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris)
+      if (stopAll || ctx.isCancelled()) { stopAll = true; return null; }
       try {
         return { rs: await untilCancelled(searchPlaces(q.query, q.locality, ctx.settings.region, page), ctx.isCancelled), cached: false };
       } catch (error) {
@@ -1037,6 +1040,8 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       // (la cible n'arrête PAS une recherche commencée : la mémoire la croirait finie et ses pages suivantes seraient perdues)
       while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported &&
              last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
+        // Reprise : recherche déjà finie avant la coupure → seulement ses pages déjà payées, aucune nouvelle
+        if (ctx.finishedQueries?.has(q.query) && !ctx.pageCache?.has(pageKey(q.query, stat.received))) break;
         if (stopAll) { cut = true; break; } // elle voulait sa page suivante : pages manquantes
         const skip = stat.received;
         const next = await fetchPage(q, { limit: PAGE_SIZE, skip });

@@ -153,6 +153,7 @@ export function createFakePrisma() {
     const applyData = (row: Row, data: Row) => {
       for (const [k, v] of Object.entries(data)) {
         if (v && typeof v === "object" && "increment" in (v as Row)) row[k] = ((row[k] as number) ?? 0) + ((v as Row).increment as number);
+        else if (v && typeof v === "object" && "decrement" in (v as Row)) row[k] = ((row[k] as number) ?? 0) - ((v as Row).decrement as number);
         else row[k] = v;
       }
       row.updatedAt = new Date();

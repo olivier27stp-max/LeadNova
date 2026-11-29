@@ -682,4 +682,63 @@ test("repêchage : % et _ dans un nom sont du texte, pas des jokers", async () =
   assert.equal(same?.id, "pxb");
 });
 
+test("reprise : la recherche rejouée garde TOUTES les pages déjà payées et ne paie rien de plus pour une recherche finie", async () => {
+  reset();
+  // 30 couvreurs qui sortent sur « toiture » ET « couvreur » ; « toiture » répond plus lentement (ordre d'arrivée réel)
+  const overlap = Array.from({ length: 30 }, (_, i) => ({
+    name: `Toitures Nom${i}`, zone: "Drummondville", city: "Drummondville", category: "Entrepreneur en toiture",
+    terms: ["toiture", "couvreur"], phone: `819-555-${String(1000 + i)}`, reviews: 30, roofer: true,
+  }));
+  const maps = installFakeMaps(overlap);
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("api.outscraper") && /query=toiture/i.test(String(input))) await new Promise((r) => setTimeout(r, 40));
+    return inner(input, init);
+  }) as typeof fetch;
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    Object.assign(job().settings as Record<string, unknown>, { terms: ["bardeaux", "toiture", "couvreur"], plan: ECONOMIC_PLAN });
+    const checkpoints: CitySearch[] = [];
+    await searchCity(cityCtx({ onCheckpoint: async (p) => { checkpoints.push(JSON.parse(JSON.stringify(p))); } }));
+    const cp = checkpoints[1]; // après la vague 2, le serveur redémarre
+    globalThis.fetch = inner; // après le redémarrage, les pages viennent de la sauvegarde
+    const t0 = tasks()[0];
+    Object.assign(t0, { attempts: 1, raw: cp, status: "PENDING", availableAt: new Date(0) });
+    const before = maps.calls.length;
+    await runDiscoveryWorker();
+    const raw = t0.raw as CitySearch;
+    const lost = Object.keys(cp.pages ?? {}).filter((k) => !(k in (raw.pages ?? {})));
+    assert.deepEqual(lost, [], "aucune page payée perdue");
+    const finished = new Set(cp.queries.filter((q) => !q.truncated && !q.error).map((q) => q.query));
+    const repaid = maps.calls.slice(before).filter((c) => [...finished].some((q) => c.query.startsWith(q)));
+    assert.deepEqual(repaid, [], "rien de plus payé pour une recherche finie avant la coupure");
+    assert.equal(t0.status, "DONE");
+    assert.equal(prospects().length, 30, "toutes les entreprises payées enregistrées");
+  } finally {
+    globalThis.fetch = inner;
+    maps.restore();
+  }
+});
+
+test("« Arrêter » pendant la pause avant un nouvel essai (503) : la recherche n'est pas renvoyée", async () => {
+  reset();
+  let stopped = false;
+  const maps = installFakeMaps(world, {
+    respond: (q) => {
+      if (!q.startsWith("Entrepreneur en toiture")) return null;
+      setTimeout(() => { stopped = true; }, 300);
+      return new Response("Service unavailable", { status: 503 });
+    },
+  });
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    const out = await searchCity(cityCtx({ isCancelled: () => stopped }));
+    assert.equal(maps.calls.length, 1, "aucun envoi après « Arrêter »");
+    assert.equal(out.complete, false);
+    assert.equal(out.records, 0);
+  } finally {
+    maps.restore();
+  }
+});
+
 run("Découverte — file persistante");
