@@ -1,7 +1,7 @@
 /**
  * Faux client Prisma en mémoire pour les tests d'intégration (aucune base de données).
  * Couvre seulement ce que le code des réponses et de Slack utilise : where simples (égalité, in, notIn, lt, not,
- * relation « prospect »), orderBy sur une clé, take, contraintes uniques (erreur P2002).
+ * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), contraintes uniques (erreur P2002).
  */
 type Row = Record<string, unknown>;
 
@@ -12,6 +12,7 @@ const UNIQUES: Record<string, string[][]> = {
   workspaceMember: [["workspaceId", "userId"]],
   inboundMessage: [["workspaceId", "messageId"]],
   emailAccount: [["workspaceId", "email"]],
+  enrichmentJobItem: [["jobId", "prospectId"]],
 };
 
 const COMPOUND: Record<string, string[]> = {
@@ -94,9 +95,34 @@ export function createFakePrisma() {
           row.status ??= "PENDING";
           row.attempts ??= 0;
         }
+        if (name === "enrichmentJobItem") {
+          row.status ??= "PENDING";
+          row.attempts ??= 0;
+          row.availableAt ??= new Date(0);
+        }
         checkUnique(name, row);
         t(name).push(row);
         return row;
+      },
+      createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates?: boolean }) => {
+        let count = 0;
+        for (const d of data) {
+          const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...d };
+          if (name === "enrichmentJobItem") {
+            row.status ??= "PENDING";
+            row.attempts ??= 0;
+            row.availableAt ??= new Date(0);
+          }
+          try {
+            checkUnique(name, row);
+          } catch (e) {
+            if (skipDuplicates) continue;
+            throw e;
+          }
+          t(name).push(row);
+          count++;
+        }
+        return { count };
       },
       update: async ({ where, data }: { where: Row; data: Row }) => {
         const row = t(name).find((r) => match(name, r, where));

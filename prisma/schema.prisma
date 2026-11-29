@@ -812,3 +812,41 @@ model InboundMessage {
   @@index([workspaceId, createdAt])
   @@map("inbound_messages")
 }
+
+// File d'enrichissement persistante : survit aux redémarrages et aux déploiements, reprend toute seule.
+model EnrichmentJob {
+  id          String    @id @default(cuid())
+  workspaceId String
+  kind        String    // enrich (sélection, lot ou un seul) | deep (approfondissement)
+  status      String    @default("RUNNING") // RUNNING | CANCELLING | DONE | CANCELLED
+  current     String?   // prospect en cours (affichage)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  finishedAt  DateTime?
+  items       EnrichmentJobItem[]
+
+  @@index([workspaceId, status])
+  @@index([status])
+  @@map("enrichment_jobs")
+}
+
+model EnrichmentJobItem {
+  id          String    @id @default(cuid())
+  jobId       String
+  workspaceId String
+  prospectId  String
+  status      String    @default("PENDING") // PENDING | RUNNING | ENRICHED | NO_DATA | FAILED | CANCELLED
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now()) // reprise différée après une erreur passagère
+  lockedUntil DateTime? // bail : passé ce délai, un prospect RUNNING abandonné (serveur arrêté) est repris
+  error       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  finishedAt  DateTime?
+  job         EnrichmentJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, prospectId])
+  @@index([status, availableAt])
+  @@index([jobId, status])
+  @@map("enrichment_job_items")
+}

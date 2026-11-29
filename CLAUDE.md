@@ -31,6 +31,7 @@ AI-powered B2B lead generation & outreach CRM. French UI. Single-tenant.
 src/lib/db.ts           — Prisma client singleton (pg adapter)
 src/lib/config.ts       — TARGET_CITIES, TARGET_INDUSTRIES, COMPANY_INFO
 src/lib/enrichment.ts   — Web scraping (Cheerio), 64KB
+src/lib/enrichment-queue.ts — File d'enrichissement PERSISTANTE (tables enrichment_jobs / enrichment_job_items) : jamais d'avancement en mémoire ni de promesse lancée dans le vide. Travailleur ENRICH_CONCURRENCY (défaut 3) avec bail de 4 min (lockedUntil) → reprise automatique après redémarrage/déploiement (planificateur chaque minute + au démarrage) ; erreurs passagères : nouvel essai (3 max) ; une nouvelle sélection s'AJOUTE au travail en cours ; « Arrêter » = CANCELLING en base. Routes /api/prospects/enrich (GET avancement, POST, DELETE) et /deep-enrich
 src/lib/discovery.ts    — Google Search API discovery, 64KB
 src/lib/outreach.ts     — Claude AI email generation
 src/lib/lead-scoring.ts — Score /100 profil Lume : courriel réel 20 (deviné 5), tél 10, site 5, ville 5, avis 20–300 → 20, CRM concurrent 30, industrie 10

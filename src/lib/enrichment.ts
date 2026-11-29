@@ -1,8 +1,6 @@
-import { untilCancelled, CancelledError } from "./cancellable";
 import * as cheerio from "cheerio";
 import { prisma } from "./db";
 import { calculateLeadScore } from "./lead-scoring";
-import { logActivity } from "./activity";
 import { FormDetectionAccumulator } from "./form-detection";
 import { websiteKey } from "./discovery";
 
@@ -42,8 +40,15 @@ const OBFUSCATED_AT = /\s*[\[({]\s*(?:at|@|arobase|chez)\s*[\])}]\s*/gi;
 const OBFUSCATED_DOT = /\s*[\[({]\s*(?:dot|point|\.)\s*[\])}]\s*/gi;
 
 // ─── Max pages to fetch per prospect (performance cap) ──
-// Can be overridden by deep enrichment mode
-let MAX_PAGES_PER_PROSPECT = 12;
+// Mode approfondi : plus de pages. Passé en option à chaque appel (jamais une variable globale modifiée :
+// plusieurs prospects sont enrichis en parallèle).
+const MAX_PAGES_PER_PROSPECT = 12;
+const DEEP_MAX_PAGES_PER_PROSPECT = 25;
+
+export interface EnrichOptions {
+  /** Approfondissement : plus de pages et chemins de contact supplémentaires */
+  deep?: boolean;
+}
 
 // ─── Pages to scan (French + English, ordered by priority) ──
 const CONTACT_PATHS = [
@@ -1318,7 +1323,7 @@ async function findFallbackProspectData(prospect: {
 // ═══════════════════════════════════════════════════════════
 // MAIN ENRICHMENT FUNCTION
 // ═══════════════════════════════════════════════════════════
-async function enrichProspectCore(prospectId: string, deadline?: number): Promise<{
+async function enrichProspectCore(prospectId: string, deadline?: number, opts: EnrichOptions = {}): Promise<{
   email?: string;
   secondaryEmail?: string;
   contactPageUrl?: string;
@@ -1327,6 +1332,8 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
   city?: string;
   noData?: boolean;
 }> {
+  const maxPages = opts.deep ? DEEP_MAX_PAGES_PER_PROSPECT : MAX_PAGES_PER_PROSPECT;
+  const contactPaths = opts.deep ? [...CONTACT_PATHS, ...DEEP_CONTACT_PATHS.filter((x) => !CONTACT_PATHS.includes(x))] : CONTACT_PATHS;
   // Après le délai (enrichWithTimeout), on n'écrit plus rien : le lot est déjà passé au suivant.
   const guardedUpdate = async (data: Record<string, unknown>) => {
     assertBeforeDeadline(deadline);
@@ -1471,7 +1478,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
   // Helper to process a page (with global page limit)
   async function processPage(url: string): Promise<boolean> {
     if (visitedUrls.has(url)) return false;
-    if (pagesScanned >= MAX_PAGES_PER_PROSPECT) return false;
+    if (pagesScanned >= maxPages) return false;
     if (deadline && Date.now() > deadline) return false;
     visitedUrls.add(url);
     pagesScanned++;
@@ -1539,8 +1546,8 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
 
   if (!hasEverything() || !contactPageUrl) {
     // 2b: Try common contact paths (/contact, /nous-joindre, etc.)
-    for (const path of CONTACT_PATHS) {
-      if (pagesScanned >= MAX_PAGES_PER_PROSPECT) break;
+    for (const path of contactPaths) {
+      if (pagesScanned >= maxPages) break;
       const url = `${baseUrl}${path}`;
       if (visitedUrls.has(url)) continue;
 
@@ -1556,7 +1563,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
   // Elles servent aussi à détecter le formulaire (étape 3a).
   if (allEmails.length === 0) {
     for (const url of discoveredRequestUrls.slice(0, 3)) {
-      if (pagesScanned >= MAX_PAGES_PER_PROSPECT) break;
+      if (pagesScanned >= maxPages) break;
       await processPage(url);
       if (allEmails.length > 0) break;
     }
@@ -1638,7 +1645,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
 
     // Scan up to 4 more pages
     for (const url of prioritized.slice(0, 4)) {
-      if (pagesScanned >= MAX_PAGES_PER_PROSPECT) break;
+      if (pagesScanned >= maxPages) break;
       await processPage(url);
       if (hasEverything()) break;
     }
@@ -1756,11 +1763,11 @@ async function enrichProspectCore(prospectId: string, deadline?: number): Promis
  * Enrichit un prospect puis complète la segmentation par formulaire :
  * un prospect qui n'a toujours pas de site après l'enrichissement est classé NO_WEBSITE.
  */
-export async function enrichProspect(prospectId: string, deadline?: number): Promise<Awaited<ReturnType<typeof enrichProspectCore>>> {
+export async function enrichProspect(prospectId: string, deadline?: number, opts: EnrichOptions = {}): Promise<Awaited<ReturnType<typeof enrichProspectCore>>> {
   // Trace de la tentative : un prospect NEW sans résultat garde son statut, mais enrichedAt marque
   // l'essai pour que le lot automatique ne le reprenne pas en boucle (voir ENRICH_RETRY_DAYS).
   await prisma.prospect.updateMany({ where: { id: prospectId, status: "NEW" }, data: { enrichedAt: new Date() } });
-  const result = await enrichProspectCore(prospectId, deadline);
+  const result = await enrichProspectCore(prospectId, deadline, opts);
   const after = await prisma.prospect.findUnique({ where: { id: prospectId } });
   if (after && !after.website && after.contactFormStatus !== "NO_WEBSITE") {
     assertBeforeDeadline(deadline);
@@ -1839,14 +1846,18 @@ export async function detectProspectForms(prospectId: string): Promise<{ status:
 // ─── Per-prospect timeout wrapper (max 90s per prospect) ──
 const PROSPECT_TIMEOUT_MS = 90_000;
 
-async function enrichWithTimeout(prospectId: string): Promise<Awaited<ReturnType<typeof enrichProspect>>> {
+export async function enrichWithTimeout(prospectId: string, opts: EnrichOptions = {}): Promise<Awaited<ReturnType<typeof enrichProspect>>> {
   // Le délai est aussi passé à enrichProspect : passé ce délai, il n'écrit plus en base
   // (sinon des écritures tardives tourneraient en parallèle du prospect suivant).
   const deadline = Date.now() + PROSPECT_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = enrichProspect(prospectId, deadline, opts);
+  // Si le délai gagne, le travail abandonné finit par rejeter (« délai dépassé ») : ce rejet ne doit
+  // JAMAIS rester non géré (un rejet non géré peut faire tomber tout le serveur, et l'enrichissement avec).
+  work.catch(() => {});
   try {
     return await Promise.race([
-      enrichProspect(prospectId, deadline),
+      work,
       new Promise<Awaited<ReturnType<typeof enrichProspect>>>((_, reject) => {
         timer = setTimeout(() => reject(new Error("Enrichment timeout (90s)")), PROSPECT_TIMEOUT_MS);
       }),
@@ -1860,86 +1871,18 @@ async function enrichWithTimeout(prospectId: string): Promise<Awaited<ReturnType
 const ENRICH_RETRY_DAYS = 7;
 
 // ═══════════════════════════════════════════════════════════
-// ENRICH BY IDS (selected prospects, re-enriches already enriched)
+// RÉSULTAT D'UN PROSPECT (utilisé par la file d'enrichissement, src/lib/enrichment-queue.ts)
 // ═══════════════════════════════════════════════════════════
-export async function enrichByIds(
-  ids: string[],
-  workspaceId: string = "default"
-): Promise<{ enriched: number; total: number; skipped: number; cancelled: boolean; failed: number; noData: number }> {
-  const { setEnrichProgress, updateEnrichProgress, isCancelEnrichRequested } = await import("./enrich-progress");
+export type EnrichOutcome = "ENRICHED" | "NO_DATA" | "FAILED";
 
-  console.log("[enrichByIds] Received", ids.length, "IDs, first 3:", ids.slice(0, 3));
+export function enrichOutcome(result: Awaited<ReturnType<typeof enrichProspect>>): EnrichOutcome {
+  const foundSomething = !result.noData && !!(result.email || result.phone || result.city || result.linkedinUrl || result.contactPageUrl);
+  return foundSomething ? "ENRICHED" : result.noData ? "NO_DATA" : "FAILED";
+}
 
-  const prospects = await prisma.prospect.findMany({
-    where: { id: { in: ids }, archivedAt: null, workspaceId },
-  });
-
-  console.log("[enrichByIds] Found", prospects.length, "prospects out of", ids.length, "IDs");
-
-  setEnrichProgress({
-    status: "running",
-    target: prospects.length,
-    enriched: 0,
-    failed: 0,
-    noData: 0,
-    currentProspect: "",
-    startedAt: Date.now(),
-  }, workspaceId);
-
-  let enriched = 0;
-  let failed = 0;
-  let noData = 0;
-  for (const prospect of prospects) {
-    if (isCancelEnrichRequested(workspaceId)) break;
-    updateEnrichProgress({ currentProspect: prospect.companyName }, workspaceId);
-    try {
-      const result = await untilCancelled(enrichWithTimeout(prospect.id), () => isCancelEnrichRequested(workspaceId));
-      const foundSomething = !result.noData && !!(result.email || result.phone || result.city || result.linkedinUrl || result.contactPageUrl);
-      if (foundSomething) {
-        enriched++;
-      } else if (result.noData) {
-        noData++;
-      } else {
-        failed++;
-      }
-    } catch (error) {
-      if (error instanceof CancelledError) break;
-      failed++;
-      const msg = error instanceof Error ? error.message : "unknown";
-      console.error(`[enrichByIds] Failed for ${prospect.companyName}: ${msg}`);
-    }
-    updateEnrichProgress({ enriched, failed, noData }, workspaceId);
-    // Yield DB connection so other pages/requests can query
-    await yieldForDb();
-  }
-
-  const wasCancelled = isCancelEnrichRequested(workspaceId);
-  setEnrichProgress({
-    status: wasCancelled ? "cancelled" : "done",
-    target: prospects.length,
-    enriched,
-    failed,
-    noData,
-    currentProspect: "",
-    startedAt: 0,
-  }, workspaceId);
-
-  // Log activity
-  await logActivity({
-    action: wasCancelled ? "enrichment_started" : "enrichment_completed",
-    type: wasCancelled ? "warning" : (enriched > 0 ? "success" : "info"),
-    title: wasCancelled ? "Enrichissement arrêté" : "Enrichissement terminé",
-    details: `${enriched} prospect${enriched > 1 ? "s" : ""} enrichi${enriched > 1 ? "s" : ""} sur ${prospects.length}${failed > 0 ? `, ${failed} échoué${failed > 1 ? "s" : ""}` : ""}`,
-    metadata: {
-      prospects_created: enriched,
-      total: prospects.length,
-      failed,
-      noData,
-      cancelled: wasCancelled,
-    },
-  });
-
-  return { enriched, total: prospects.length, skipped: 0, cancelled: wasCancelled, failed, noData };
+/** Enrichissement normal d'un prospect (90 s max). */
+export async function enrichOne(prospectId: string): Promise<EnrichOutcome> {
+  return enrichOutcome(await enrichWithTimeout(prospectId));
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -2001,149 +1944,66 @@ async function deepSearchEmailInDirectories(companyName: string, city: string | 
   return [...new Set(emails.map((e) => e.toLowerCase().trim()))].filter(isValidEmail);
 }
 
-export async function deepEnrichByIds(
-  ids: string[],
-  workspaceId: string = "default"
-): Promise<{ enriched: number; total: number; skipped: number; cancelled: boolean; failed: number; noData: number }> {
-  const { setEnrichProgress, updateEnrichProgress, isCancelEnrichRequested } = await import("./enrich-progress");
-
-  const prospects = await prisma.prospect.findMany({
-    where: { id: { in: ids }, archivedAt: null, workspaceId },
+/**
+ * Approfondissement d'un prospect : efface l'ancien courriel, cherche dans les annuaires du Québec,
+ * enrichit en mode approfondi (plus de pages, plus de chemins), puis vérifie le courriel trouvé.
+ */
+export async function deepEnrichOne(prospectId: string): Promise<EnrichOutcome> {
+  const prospect = await prisma.prospect.findUnique({
+    where: { id: prospectId },
     select: { id: true, companyName: true, city: true, website: true },
   });
+  if (!prospect) return "FAILED";
 
-  setEnrichProgress({
-    status: "running",
-    target: prospects.length,
-    enriched: 0,
-    failed: 0,
-    noData: 0,
-    currentProspect: "",
-    startedAt: Date.now(),
-  }, workspaceId);
+  // 1. Effacer l'ancien courriel pour que l'enrichissement en trouve un nouveau
+  await prisma.prospect.update({
+    where: { id: prospect.id },
+    data: { email: null, emailStatus: null, emailVerifiedAt: null, emailVerificationResult: { set: null } },
+  });
+  await yieldForDb();
 
-  // Switch to deep mode: more pages, extra contact paths in enrichProspect
-  MAX_PAGES_PER_PROSPECT = 25;
-
-  let enriched = 0;
-  let failed = 0;
-  let noData = 0;
-
-  try {
-    for (const prospect of prospects) {
-      if (isCancelEnrichRequested(workspaceId)) break;
-      updateEnrichProgress({ currentProspect: prospect.companyName }, workspaceId);
-
-      try {
-        // 1. Clear old email so enrichProspect discovers fresh data
-        await prisma.prospect.update({
-          where: { id: prospect.id },
-          data: {
-            email: null,
-            emailStatus: null,
-            emailVerifiedAt: null,
-            emailVerificationResult: { set: null },
-          },
-        });
-        await yieldForDb();
-
-        // 2. Pre-seed: search Quebec directories for email
-        const domain = prospect.website ? (() => {
-          try { return new URL(normalizeBaseUrl(prospect.website!)).hostname.replace(/^www\./, ""); } catch { return null; }
-        })() : null;
-        const directoryEmails = await deepSearchEmailInDirectories(prospect.companyName, prospect.city, domain);
-        if (directoryEmails.length > 0) {
-          console.log(`[deepEnrich] ${prospect.companyName} — directory found: ${directoryEmails.join(", ")}`);
-          // Pre-seed best email so enrichProspect can compare/confirm it.
-          // Un courriel d'annuaire hors du domaine du site est marqué deviné : il peut être celui
-          // de l'annuaire ou d'une autre entreprise, et l'enrichissement pourra le remplacer.
-          const seeded = directoryEmails.find((e) => emailMatchesDomain(e, domain)) ?? directoryEmails[0];
-          await prisma.prospect.update({
-            where: { id: prospect.id },
-            data: { email: seeded, emailGuessed: !emailMatchesDomain(seeded, domain) },
-          });
-          await yieldForDb();
-        }
-
-        // 3. Run enrichProspect with extra contact paths active
-        // Temporarily append deep paths to CONTACT_PATHS for this run
-        const originalLen = CONTACT_PATHS.length;
-        CONTACT_PATHS.push(...DEEP_CONTACT_PATHS.filter((p) => !CONTACT_PATHS.includes(p)));
-
-        try {
-          const result = await enrichWithTimeout(prospect.id);
-          const foundSomething = !result.noData && !!(result.email || result.phone || result.city || result.linkedinUrl || result.contactPageUrl);
-          if (foundSomething) enriched++;
-          else if (result.noData) noData++;
-          else failed++;
-
-          // Auto-verify new email found during deep enrichment
-          if (result.email) {
-            try {
-              const { verifyEmail } = await import("./email-verifier");
-              const verResult = await verifyEmail(result.email);
-              await prisma.prospect.update({
-                where: { id: prospect.id },
-                data: {
-                  emailStatus: verResult.status,
-                  emailVerifiedAt: new Date(),
-                  emailVerificationResult: verResult as object,
-                },
-              });
-              await yieldForDb();
-              console.log(`[deepEnrich] ${prospect.companyName} — email verified: ${result.email} → ${verResult.status}`);
-            } catch (verErr) {
-              console.warn(`[deepEnrich] Email verification failed for ${prospect.companyName}: ${verErr}`);
-            }
-          }
-        } finally {
-          // Restore original CONTACT_PATHS length
-          CONTACT_PATHS.splice(originalLen);
-        }
-      } catch (error) {
-        failed++;
-        console.error(`[deepEnrich] Failed for ${prospect.companyName}: ${error instanceof Error ? error.message : error}`);
-      }
-
-      updateEnrichProgress({ enriched, failed, noData }, workspaceId);
-      await yieldForDb();
-    }
-  } finally {
-    // Always restore normal page limit
-    MAX_PAGES_PER_PROSPECT = 12;
+  // 2. Annuaires du Québec (PagesJaunes, Canada411, Yelp…)
+  const domain = prospect.website ? (() => {
+    try { return new URL(normalizeBaseUrl(prospect.website!)).hostname.replace(/^www\./, ""); } catch { return null; }
+  })() : null;
+  const directoryEmails = await deepSearchEmailInDirectories(prospect.companyName, prospect.city, domain);
+  if (directoryEmails.length > 0) {
+    console.log(`[deepEnrich] ${prospect.companyName} — directory found: ${directoryEmails.join(", ")}`);
+    // Un courriel d'annuaire hors du domaine du site est marqué deviné : il peut être celui
+    // de l'annuaire ou d'une autre entreprise, et l'enrichissement pourra le remplacer.
+    const seeded = directoryEmails.find((e) => emailMatchesDomain(e, domain)) ?? directoryEmails[0];
+    await prisma.prospect.update({
+      where: { id: prospect.id },
+      data: { email: seeded, emailGuessed: !emailMatchesDomain(seeded, domain) },
+    });
+    await yieldForDb();
   }
 
-  const wasCancelled = isCancelEnrichRequested(workspaceId);
-  setEnrichProgress({
-    status: wasCancelled ? "cancelled" : "done",
-    target: prospects.length,
-    enriched,
-    failed,
-    noData,
-    currentProspect: "",
-    startedAt: 0,
-  }, workspaceId);
+  // 3. Enrichissement en mode approfondi
+  const result = await enrichWithTimeout(prospect.id, { deep: true });
 
-  await logActivity({
-    action: "deep_enrichment_completed",
-    type: enriched > 0 ? "success" : "info",
-    title: "Approfondissement terminé",
-    details: `${enriched} prospect${enriched > 1 ? "s" : ""} enrichi${enriched > 1 ? "s" : ""} sur ${prospects.length}`,
-    metadata: { total: prospects.length, enriched, failed, noData, cancelled: wasCancelled },
-  });
-
-  return { enriched, total: prospects.length, skipped: 0, cancelled: wasCancelled, failed, noData };
+  // 4. Vérifier le nouveau courriel
+  if (result.email) {
+    try {
+      const { verifyEmail } = await import("./email-verifier");
+      const verResult = await verifyEmail(result.email);
+      await prisma.prospect.update({
+        where: { id: prospect.id },
+        data: { emailStatus: verResult.status, emailVerifiedAt: new Date(), emailVerificationResult: verResult as object },
+      });
+      await yieldForDb();
+    } catch (verErr) {
+      console.warn(`[deepEnrich] Email verification failed for ${prospect.companyName}: ${verErr}`);
+    }
+  }
+  return enrichOutcome(result);
 }
 
 // ═══════════════════════════════════════════════════════════
 // BATCH ENRICHMENT
 // ═══════════════════════════════════════════════════════════
-export async function enrichBatch(
-  limit: number = 10,
-  workspaceId: string = "default"
-): Promise<{ enriched: number; total: number; cancelled: boolean; failed: number; noData: number }> {
-  const { setEnrichProgress, updateEnrichProgress, isCancelEnrichRequested } = await import("./enrich-progress");
-
+/** Lot automatique : les N prospects NEW pas encore tentés (ou tentés il y a plus de 7 jours). */
+export async function selectBatchIds(limit: number, workspaceId: string): Promise<string[]> {
   const prospects = await prisma.prospect.findMany({
     where: {
       status: "NEW",
@@ -2156,70 +2016,7 @@ export async function enrichBatch(
     },
     take: limit,
     orderBy: { dateDiscovered: "desc" },
+    select: { id: true },
   });
-
-  setEnrichProgress({
-    status: "running",
-    target: prospects.length,
-    enriched: 0,
-    failed: 0,
-    noData: 0,
-    currentProspect: "",
-    startedAt: Date.now(),
-  }, workspaceId);
-
-  let enriched = 0;
-  let failed = 0;
-  let noData = 0;
-  for (const prospect of prospects) {
-    if (isCancelEnrichRequested(workspaceId)) break;
-    updateEnrichProgress({ currentProspect: prospect.companyName }, workspaceId);
-    try {
-      const result = await untilCancelled(enrichWithTimeout(prospect.id), () => isCancelEnrichRequested(workspaceId));
-      const foundSomething = !result.noData && !!(result.email || result.phone || result.city || result.linkedinUrl || result.contactPageUrl);
-      if (foundSomething) {
-        enriched++;
-      } else if (result.noData) {
-        noData++;
-      } else {
-        failed++;
-      }
-    } catch (error) {
-      if (error instanceof CancelledError) break;
-      failed++;
-      const msg = error instanceof Error ? error.message : "unknown";
-      console.error(`[enrichBatch] Failed for ${prospect.companyName}: ${msg}`);
-    }
-    updateEnrichProgress({ enriched, failed, noData }, workspaceId);
-    // Yield DB connection so other pages/requests can query
-    await yieldForDb();
-  }
-
-  const wasCancelled = isCancelEnrichRequested(workspaceId);
-  setEnrichProgress({
-    status: wasCancelled ? "cancelled" : "done",
-    target: prospects.length,
-    enriched,
-    failed,
-    noData,
-    currentProspect: "",
-    startedAt: 0,
-  }, workspaceId);
-
-  // Log activity
-  await logActivity({
-    action: wasCancelled ? "enrichment_started" : "enrichment_completed",
-    type: wasCancelled ? "warning" : (enriched > 0 ? "success" : "info"),
-    title: wasCancelled ? "Enrichissement batch arrêté" : "Enrichissement batch terminé",
-    details: `${enriched} prospect${enriched > 1 ? "s" : ""} enrichi${enriched > 1 ? "s" : ""} sur ${prospects.length}${failed > 0 ? `, ${failed} échoué${failed > 1 ? "s" : ""}` : ""}`,
-    metadata: {
-      prospects_created: enriched,
-      total: prospects.length,
-      failed,
-      noData,
-      cancelled: wasCancelled,
-    },
-  });
-
-  return { enriched, total: prospects.length, cancelled: wasCancelled, failed, noData };
+  return prospects.map((p) => p.id);
 }
