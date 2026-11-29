@@ -184,6 +184,9 @@ model Prospect {
   lastCallWho               String?
   lastObjection             String?
   callbackAt                DateTime?
+  callInfo                  String?   // page Appels, colonne « Info » : FOLLOW_UP | DEMO_BOOKED | NOT_INTERESTED | CLOSED
+  callDetails               String?   // page Appels, colonne « Détails » (séparé des notes de la fiche)
+  callFavorite              Boolean   @default(false) // page Appels : étoile « favori »
   competitorCrm             String?   // CRM concurrent détecté sur le site (Jobber, Housecall Pro…)
   // ── Âge de l'entreprise (src/lib/registration-finder.ts) ──
   registrationYear          Int?      // année d'immatriculation (REQ) ou de fondation

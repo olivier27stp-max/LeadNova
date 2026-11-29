@@ -52,3 +52,23 @@ export const LOST_REASONS = {
 
 /** Issues où on a vraiment parlé à quelqu'un (signal d'engagement) */
 export const CONNECTED_OUTCOMES = new Set(["REFUSED", "CALLBACK", "CONNECTED", "SETTING_BOOKED", "DEMO_BOOKED"]);
+
+// Page Appels, colonne « Info » (statut d'appel choisi à la main) et son effet sur le Pipeline
+export const CALL_INFO = {
+  FOLLOW_UP: "Follow up",
+  DEMO_BOOKED: "Booked demo",
+  NOT_INTERESTED: "Not interested",
+  CLOSED: "Closed",
+} as const;
+export type CallInfo = keyof typeof CALL_INFO;
+
+/** Étape du Pipeline posée par la colonne « Info » (Follow up : aucune) */
+export const CALL_INFO_STAGE: Record<CallInfo, "DEMO_BOOKED" | "WON" | "LOST" | null> = {
+  FOLLOW_UP: null,
+  DEMO_BOOKED: "DEMO_BOOKED", // « Closing call prévu »
+  CLOSED: "WON", // « Payant »
+  NOT_INTERESTED: "LOST", // « Perdu »
+};
+
+/** Colonne « Appels » : le dernier appel a-t-il eu une réponse ? */
+export const NO_ANSWER_OUTCOMES = ["NO_ANSWER", "VOICEMAIL"] as const;

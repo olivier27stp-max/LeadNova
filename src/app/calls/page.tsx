@@ -8,6 +8,8 @@ import { StatCard } from "@/components/ui/stat-card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { CALL_OUTCOMES } from "@/lib/call-options";
+import { Tabs } from "@/components/ui/tabs";
+import { CallsTable } from "@/components/calls/CallsTable";
 
 type Period = "7" | "30" | "all";
 
@@ -140,7 +142,29 @@ function ProspectList({ title, icon, rows, empty, mode }: { title: string; icon:
   );
 }
 
+// Page Appels : onglet « Tableau d'appels » (par campagne) et onglet « Statistiques »
 export default function CallsPage() {
+  const [tab, setTab] = useState<"table" | "stats">("table");
+  return (
+    <div className="space-y-4">
+      <Tabs
+        tabs={[{ id: "table", label: "Tableau d'appels" }, { id: "stats", label: "Statistiques" }]}
+        active={tab}
+        onChange={(id) => setTab(id as "table" | "stats")}
+      />
+      {tab === "table" ? (
+        <div className="space-y-4">
+          <PageHeader title="Appels" description="Choisis une campagne, appelle, puis note le résultat sur chaque ligne." />
+          <CallsTable />
+        </div>
+      ) : (
+        <CallStats />
+      )}
+    </div>
+  );
+}
+
+function CallStats() {
   const [period, setPeriod] = useState<Period>("30");
   const [data, setData] = useState<KpiData | null>(null);
   const [loading, setLoading] = useState(true);

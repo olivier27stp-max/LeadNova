@@ -55,7 +55,7 @@ src/lib/call-options.ts  — Listes du journal d'appels (résultat, qui, outil, 
 src/lib/sales-stages.ts  — Étapes du pipeline (réponse positive → setting call → closing call → inscrit → payant / perdu) ; clés DEMO_* = closing call, TRIAL = inscrit
 src/lib/sales-pipeline.ts — setSalesStage / advanceSalesStage : seule façon de changer Prospect.salesStage (historique daté dans activity_logs « sales_stage », metadata { from, to })
 src/app/funnel/page.tsx  — Page « Pipeline » : tableau glisser-déposer (@dnd-kit), filtre par campagne (ou toutes), KPI (réponse, réponse positive, courriel → inscription, inscription → payant) + funnel par période (/api/pipeline)
-src/app/calls/page.tsx   — Page « Appels » : KPI, entonnoir, objections, calibrage de la Chance, rappels du jour, prospects chauds
+src/app/calls/page.tsx   — Page « Appels » : onglet « Tableau d'appels » (src/components/calls/CallsTable.tsx : choix de la campagne en entrant, colonnes Entreprise, Ville, Courriel, Numéro, Avis, Statut courriel, Appels [aucune réponse / une réponse → CallLog], Info [Prospect.callInfo → Pipeline via src/lib/call-info.ts], Détails [Prospect.callDetails]) et onglet « Statistiques » (KPI, entonnoir, objections, calibrage, rappels, prospects chauds)
 src/lib/activity.ts     — logActivity() helper
 src/lib/email-sender.ts — Nodemailer SMTP, toujours par une boîte d'envoi (rotation) ; jamais par le SMTP principal (sans boîte dispo → reporté au lendemain) ; Message-ID posé et stocké
 prisma/schema.prisma    — Full DB schema
