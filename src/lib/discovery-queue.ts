@@ -93,6 +93,18 @@ async function assertNoActiveJob(workspaceId: string) {
 
 const json = (v: unknown) => v as Prisma.InputJsonValue;
 
+/**
+ * Villes en attente qu'on peut abandonner sans perte : celles qui n'ont encore rien payé (raw vide).
+ * Une ville qui a des résultats payés (reprise après redémarrage, nouvel essai) est toujours traitée, même après
+ * « Arrêter » ou la cible atteinte : on enregistre ce qui a été payé, sans nouvelle recherche.
+ */
+async function dropUnpaidPending(jobId: string, status: "CANCELLED" | "SKIPPED", at: Date): Promise<number> {
+  const pend = await prisma.discoveryTask.findMany({ where: { jobId, status: "PENDING" }, select: { id: true, raw: true } });
+  const unpaid = pend.filter((t) => t.raw == null).map((t) => t.id);
+  if (unpaid.length) await prisma.discoveryTask.updateMany({ where: { id: { in: unpaid }, status: "PENDING" }, data: { status, finishedAt: at } });
+  return pend.length - unpaid.length;
+}
+
 /** Deux lancements simultanés : l'index unique partiel (un travail actif par espace) refuse le 2e. */
 async function createJob(data: Prisma.DiscoveryJobUncheckedCreateInput) {
   try {
@@ -227,19 +239,25 @@ export async function cancelDiscovery(workspaceId: string, kind: "discover" | "b
     orderBy: { createdAt: "desc" },
   });
   if (!job) return false;
-  if (job.status === "FINALIZING") {
-    // Recherches finies : on arrête la recherche des années (payante) ; le rattachement déjà fait reste
-    await prisma.discoveryJob.update({ where: { id: job.id }, data: { cancelRequested: true, phase: "Arrêt en cours…" } });
-    state().cancelled.add(job.id);
-    return true;
+  if (job.status === "RUNNING") {
+    const moved = await prisma.discoveryJob.updateMany({
+      where: { id: job.id, status: "RUNNING" },
+      data: { status: "CANCELLING", cancelRequested: true, phase: "Arrêt en cours…" },
+    });
+    if (moved.count === 1) {
+      state().cancelled.add(job.id);
+      await dropUnpaidPending(job.id, "CANCELLED", new Date());
+      await finalizeJob(job.id);
+      return true;
+    }
   }
-  await prisma.discoveryJob.update({ where: { id: job.id }, data: { status: "CANCELLING", cancelRequested: true, phase: "Arrêt en cours…" } });
-  state().cancelled.add(job.id);
-  await prisma.discoveryTask.updateMany({
-    where: { jobId: job.id, status: "PENDING" },
-    data: { status: "CANCELLED", finishedAt: new Date() },
+  // Recherches finies (finalisation) : on arrête la recherche des années (payante) ; le rattachement déjà fait reste
+  const late = await prisma.discoveryJob.updateMany({
+    where: { id: job.id, status: "FINALIZING" },
+    data: { cancelRequested: true, phase: "Arrêt en cours…" },
   });
-  await finalizeJob(job.id);
+  if (late.count === 0) return false;
+  state().cancelled.add(job.id);
   return true;
 }
 
@@ -333,17 +351,15 @@ type ClaimedTask = {
 /** Prend la prochaine ville (un seul travail à la fois par ville ; conditionnel : jamais deux fois la même). */
 async function claimNext(at: Date): Promise<ClaimedTask | null> {
   const jobs = await prisma.discoveryJob.findMany({
-    where: { status: "RUNNING" },
+    where: { status: { in: ["RUNNING", "CANCELLING"] } },
     orderBy: { createdAt: "asc" },
-    select: { id: true, kind: true, target: true, newCount: true },
+    select: { id: true, kind: true, target: true, newCount: true, status: true },
   });
   for (const job of jobs) {
-    // Cible atteinte : les villes restantes ne sont pas cherchées (rien n'est payé ni mémorisé pour elles)
-    if (job.kind === "discover" && job.target > 0 && job.newCount >= job.target) {
-      await prisma.discoveryTask.updateMany({ where: { jobId: job.id, status: "PENDING" }, data: { status: "SKIPPED", finishedAt: at } });
-      await finalizeJob(job.id, at);
-      continue;
-    }
+    // Arrêtée ou cible atteinte : les villes qui n'ont rien payé ne sont pas cherchées ; celles qui ont des
+    // résultats payés sont encore traitées (sans nouvelle recherche)
+    const stopped = job.status !== "RUNNING" || (job.kind === "discover" && job.target > 0 && job.newCount >= job.target);
+    if (stopped) await dropUnpaidPending(job.id, job.status === "RUNNING" ? "SKIPPED" : "CANCELLED", at);
     const busy = await prisma.discoveryTask.count({ where: { jobId: job.id, status: "RUNNING" } });
     if (busy > 0) continue;
     const cand = await prisma.discoveryTask.findFirst({
@@ -374,11 +390,14 @@ export function isTransient(msg: string): boolean {
 async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
   const s = state();
   const job = await prisma.discoveryJob.findUnique({ where: { id: task.jobId } });
-  if (!job || job.status !== "RUNNING") {
-    await prisma.discoveryTask.update({ where: { id: task.id }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
+  // Travail arrêté : seule une ville qui a déjà des résultats payés est encore traitée (enregistrés, sans nouvelle recherche)
+  if (!job || (job.status !== "RUNNING" && !(job.status === "CANCELLING" && task.raw))) {
+    await prisma.discoveryTask.updateMany({ where: { id: task.id, status: "RUNNING" }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
     await finalizeJob(task.jobId, now());
     return;
   }
+  // Plus aucune nouvelle recherche payée : cible atteinte ou crédits refusés (on enregistre seulement ce qui est payé)
+  const noMoreSearch = (job.kind === "discover" && job.target > 0 && job.newCount >= job.target) || !!job.error;
   const settings = job.settings as unknown as JobSettings;
   const benchmark = job.kind === "benchmark";
   const pair = benchmark ? settings.pairs?.[Math.floor(task.ord / 2)] : undefined;
@@ -386,7 +405,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
   const label = pair ? `${pair.label} (${before ? "avant" : "après"})` : task.city;
 
   // Étape en cours + prolongation du bail : écritures une à la fois et au plus toutes les 2 s
-  let stopRequested = false;
+  let stopRequested = job.status !== "RUNNING";
   let lastWrite = 0;
   let chain: Promise<void> = Promise.resolve();
   const onPhase = (phase: string): Promise<void> => {
@@ -457,7 +476,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
 
     // Résultats déjà payés (reprise après un redémarrage) : on ne recherche pas une 2e fois
     let search = task.raw as CitySearch | null;
-    if (search && search.complete === false && !isCancelled()) {
+    if (search && search.complete === false && !isCancelled() && !noMoreSearch) {
       // Ville interrompue en pleine recherche : les pages reçues sont réutilisées, seules les suivantes sont payées
       for (const [k, v] of buildPageCache(search)) cache.set(k, v);
       prevRecords = search.records ?? 0;
@@ -494,8 +513,8 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
           skipDuplicates: true,
         });
       }
-      // Mémoire APRÈS l'enregistrement, seulement si la ville a fini ses recherches
-      if (search.complete !== false) await rememberCityQueries(job.workspaceId, task.city, outcome.perQuery, now());
+      // Mémoire APRÈS l'enregistrement : les recherches finies seulement (interrompues ou en échec exclues par processCity)
+      await rememberCityQueries(job.workspaceId, task.city, outcome.perQuery, now());
     }
 
     const stats = {
@@ -516,6 +535,7 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
       where: { id: task.id },
       data: { status: cancelled ? "CANCELLED" : "DONE", stats: json(stats), newCount: outcome.created.length, error: null, lockedUntil: null, finishedAt: now() },
     });
+    // Point de non-retour : la ville est enregistrée ; une erreur ensuite est seulement notée (jamais de 2e passage)
     if (!benchmark && outcome.rejections.length) {
       try {
         await prisma.discoveryRejection.createMany({
@@ -533,18 +553,29 @@ async function processTask(task: ClaimedTask, now: () => Date): Promise<void> {
         console.error(`[discovery-queue] rejets de ${label} non enregistrés :`, err instanceof Error ? err.message : err);
       }
     }
-    await refreshJobCounters(job.id);
-    if (search.quotaError) await stopForQuota(job.id, job.workspaceId, search.quotaError, now());
+    try {
+      await refreshJobCounters(job.id);
+    } catch (err) {
+      console.error(`[discovery-queue] compteurs non recalculés (rattrapés à la finalisation) :`, err instanceof Error ? err.message : err);
+    }
+    if (search.quotaError) {
+      try {
+        await stopForQuota(job.id, job.workspaceId, search.quotaError, now());
+      } catch (err) {
+        console.error(`[discovery-queue] arrêt pour quota non enregistré (la ville suivante le refera) :`, err instanceof Error ? err.message : err);
+      }
+    }
   } catch (err) {
     await chain;
+    // Conditionnel : une ville déjà terminée (DONE / CANCELLED) n'est jamais rouverte
     if (err instanceof CancelledError) {
-      await prisma.discoveryTask.update({ where: { id: task.id }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
+      await prisma.discoveryTask.updateMany({ where: { id: task.id, status: "RUNNING" }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
     } else {
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
       const retry = isTransient(msg) && task.attempts < MAX_TASK_ATTEMPTS;
       console.error(`[discovery-queue] ${label} (essai ${task.attempts}) : ${msg}${retry ? " — nouvel essai plus tard" : ""}`);
-      await prisma.discoveryTask.update({
-        where: { id: task.id },
+      await prisma.discoveryTask.updateMany({
+        where: { id: task.id, status: "RUNNING" },
         data: retry
           ? { status: "PENDING", error: msg, lockedUntil: null, availableAt: new Date(now().getTime() + 30_000 * task.attempts) }
           : { status: "FAILED", error: msg, lockedUntil: null, finishedAt: now() },
@@ -574,7 +605,8 @@ async function refreshJobCounters(jobId: string) {
 /** Clé refusée ou crédits épuisés : toutes les villes suivantes échoueraient (et coûteraient un appel chacune). */
 async function stopForQuota(jobId: string, workspaceId: string, message: string, at: Date) {
   await prisma.discoveryJob.update({ where: { id: jobId }, data: { error: message } });
-  await prisma.discoveryTask.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", error: message, finishedAt: at } });
+  // Les villes qui ont déjà des résultats payés sont encore enregistrées (sans nouvelle recherche)
+  await dropUnpaidPending(jobId, "CANCELLED", at);
   await logActivity({
     workspaceId,
     action: "discovery_error",
@@ -619,15 +651,18 @@ export async function finalizeJob(jobId: string, at: Date = new Date()): Promise
   const running = await prisma.discoveryTask.count({ where: { jobId, status: "RUNNING" } });
   const pending = await prisma.discoveryTask.count({ where: { jobId, status: "PENDING" } });
   if (running > 0 || (job.status === "RUNNING" && pending > 0)) return;
-  if (pending > 0) {
-    await prisma.discoveryTask.updateMany({ where: { jobId, status: "PENDING" }, data: { status: "CANCELLED", finishedAt: at } });
-  }
+  // Arrêt : les villes qui n'ont rien payé sont annulées ; une ville avec des résultats payés est d'abord enregistrée
+  if (pending > 0 && (await dropUnpaidPending(jobId, "CANCELLED", at)) > 0) return;
 
   const won = await prisma.discoveryJob.updateMany({
     where: { id: jobId, status: job.status, ...(job.status === "FINALIZING" ? { lockedUntil: { lt: at } } : {}) },
     data: { status: "FINALIZING", phase: "Finalisation…", lockedUntil: new Date(at.getTime() + FINALIZE_LEASE_MS) },
   });
   if (won.count === 0) return;
+  // Compteurs recalculés depuis les villes (un recalcul manqué après une ville est rattrapé ici)
+  await refreshJobCounters(jobId);
+  const fresh = await prisma.discoveryJob.findUnique({ where: { id: jobId } });
+  if (fresh) Object.assign(job, { foundCount: fresh.foundCount, newCount: fresh.newCount, knownCount: fresh.knownCount, filteredOut: fresh.filteredOut, error: fresh.error, cancelRequested: fresh.cancelRequested });
   const cancelled = !job.error && (job.cancelRequested || (await prisma.discoveryTask.count({ where: { jobId, status: "CANCELLED" } })) > 0);
   // Aucune ville réussie et au moins une en échec : le travail a échoué (pas « terminé » avec 0 résultat)
   let error = job.error;
@@ -640,9 +675,10 @@ export async function finalizeJob(jobId: string, at: Date = new Date()): Promise
   }
 
   try {
-    const result = job.kind === "benchmark" ? await finalizeBenchmark(job) : await finalizeDiscovery({ ...job, error }, cancelled);
+    const result = job.kind === "benchmark" ? await finalizeBenchmark({ ...job, error }) : await finalizeDiscovery({ ...job, error }, cancelled);
     // « Arrêter » cliqué pendant la finalisation
     const late = !cancelled && !error && ((await prisma.discoveryJob.findUnique({ where: { id: jobId }, select: { cancelRequested: true } }))?.cancelRequested ?? false);
+    if (late && job.kind === "discover") Object.assign(result, { cancelled: true, message: `Recherche arrêtée (${job.newCount} nouveaux trouvés avant l'arrêt)` });
     await prisma.discoveryJob.update({
       where: { id: jobId },
       data: {
@@ -746,6 +782,9 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Recor
   const newIds = linkedNew.length
     ? (await prisma.prospect.findMany({ where: { id: { in: linkedNew }, workspaceId: job.workspaceId, archivedAt: null }, select: { id: true } })).map((p) => p.id)
     : [];
+  // Filet : prospects créés par ce lot sans lien (ville tombée en échec juste après l'enregistrement)
+  const orphans = await prisma.prospect.findMany({ where: { workspaceId: job.workspaceId, importBatchId: job.batchId, archivedAt: null }, select: { id: true } });
+  for (const o of orphans) if (!newIds.includes(o.id) && !links.some((l) => l.prospectId === o.id)) newIds.push(o.id);
   const otherIds = links.filter((l) => l.kind !== "NEW").map((l) => l.prospectId);
 
   // Rattachement à la campagne : nouveaux prospects + prospects déjà connus encore libres
@@ -997,7 +1036,7 @@ async function cleanupOld(at: Date): Promise<void> {
   s.lastCleanup = at.getTime();
   try {
     await prisma.discoveryTask.updateMany({
-      where: { finishedAt: { lt: new Date(at.getTime() - RAW_KEEP_DAYS * 86400_000) } },
+      where: { finishedAt: { lt: new Date(at.getTime() - RAW_KEEP_DAYS * 86400_000) }, raw: { not: Prisma.DbNull } },
       data: { raw: Prisma.DbNull },
     });
     await prisma.discoveryRejection.deleteMany({

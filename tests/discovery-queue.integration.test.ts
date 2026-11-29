@@ -364,10 +364,13 @@ test("cible : la ville cesse de chercher quand elle a assez d'entreprises (dépe
   try {
     await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 3, start: false });
     await runDiscoveryWorker();
-    assert.ok(maps.calls.length <= 2 && maps.calls.length < big, `${maps.calls.length} recherches contre ${big}`);
+    assert.equal(new Set(maps.calls.map((c) => c.query)).size, 1, "une seule recherche lancée");
+    assert.ok(maps.calls.length < big, `${maps.calls.length} pages contre ${big}`);
     assert.ok(prospects().length >= 3, "la cible est atteinte");
-    const stats = tasks()[0].stats as { avoided: number };
+    const stats = tasks()[0].stats as { avoided: number; queries: { pages: number }[] };
     assert.ok(stats.avoided > 0, "recherches évitées comptées");
+    // Une recherche commencée va au bout de ses pages : la mémoire ne la croit pas finie à tort
+    assert.equal(stats.queries[0].pages, maps.calls.length, "pages suivantes lues malgré la cible");
   } finally {
     maps.restore();
   }
@@ -489,10 +492,111 @@ test("même nom dans la même ville (contrainte unique) : le prospect existant e
   assert.equal(first?.created, true);
   assert.deepEqual(again, { id: first?.id, created: false });
   assert.equal(prospects().length, 1);
-  // Repêchage : retrouvé par téléphone ou site aussi
+  // Repêchage : même entreprise = identifiant Google ou nom + ville (sans tenir compte de la casse) ; un téléphone partagé ne suffit pas
   db._tables.prospect[0].phone = "819-000-2222";
-  const byPhone = await findExistingProspect("ws", { companyName: "Autre nom", city: "Wickham", industry: "", source: "outscraper", phone: "(819) 000-2222" });
-  assert.equal(byPhone?.id, first?.id);
+  const byName = await findExistingProspect("ws", { companyName: "toitures doublon", city: "drummondville", industry: "", source: "outscraper" });
+  assert.equal(byName?.id, first?.id);
+  const byPlace = await findExistingProspect("ws", { companyName: "Nom changé", city: "Wickham", industry: "", source: "outscraper", placeId: "pa" });
+  assert.equal(byPlace?.id, first?.id);
+  const samePhone = await findExistingProspect("ws", { companyName: "Gouttières Doublon", city: "Drummondville", industry: "", source: "outscraper", phone: "819-000-2222" });
+  assert.equal(samePhone, null, "autre entreprise du même propriétaire : pas confondue");
+  // Un prospect actif passe avant un archivé
+  db._tables.prospect.push({ id: "old", workspaceId: "ws", companyName: "Nom changé", city: "Wickham", googlePlaceId: "pz", archivedAt: new Date() });
+  db._tables.prospect.push({ id: "live", workspaceId: "ws", companyName: "Nom Changé", city: "Wickham", archivedAt: null });
+  const preferActive = await findExistingProspect("ws", { companyName: "Nom changé", city: "Wickham", industry: "", source: "outscraper", placeId: "pz" });
+  assert.equal(preferActive?.id, "live");
+});
+
+test("crédits épuisés en pleine ville : les recherches finies sont mémorisées (jamais repayées), la coupée ne l'est pas", async () => {
+  reset();
+  let maps = installFakeMaps(world, { respond: (q) => (q.startsWith("bardeaux") ? new Response("Payment required", { status: 402 }) : null) });
+  let remembered: string[];
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    await runDiscoveryWorker();
+    assert.equal(job().status, "FAILED");
+    assert.ok(prospects().length > 0, "ce qui a été payé est enregistré");
+    remembered = (db._tables.discoveryQuery ?? []).map((m) => String(m.query));
+    assert.ok(remembered.length > 0, "recherches finies mémorisées");
+    assert.ok(!remembered.some((q) => q.startsWith("bardeaux")), "la recherche refusée n'est pas mémorisée");
+    const truncated = (tasks()[0].stats as { queries: { query: string; truncated?: boolean }[] }).queries.filter((q) => q.truncated).map((q) => q.query);
+    assert.ok(!remembered.some((q) => truncated.includes(q)), "les recherches coupées par l'arrêt ne sont pas mémorisées");
+  } finally {
+    maps.restore();
+  }
+  // Crédits rechargés : la découverte suivante ne repaie pas les recherches déjà faites
+  maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    await runDiscoveryWorker();
+    assert.ok(!maps.calls.some((c) => remembered.some((q) => c.query.startsWith(q))), "aucune recherche mémorisée repayée");
+  } finally {
+    maps.restore();
+  }
+});
+
+test("« Arrêter » pendant qu'une ville payée attend sa reprise : ses résultats sont enregistrés, rien n'est repayé", async () => {
+  reset({ cities: ["Drummondville", "Victoriaville"] });
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "all", target: 500, campaignId: "c1", start: false });
+    const checkpoints: CitySearch[] = [];
+    await searchCity(cityCtx({ onCheckpoint: async (p) => { checkpoints.push(JSON.parse(JSON.stringify(p))); } }));
+    const paid = maps.calls.length;
+    const [t0, t1] = tasks();
+    // Redémarrage en pleine ville : bail encore valide, l'utilisateur clique « Arrêter »
+    Object.assign(t0, { status: "RUNNING", attempts: 1, raw: checkpoints[1], lockedUntil: new Date(Date.now() + TASK_LEASE_MS) });
+    assert.equal(await cancelDiscovery("ws"), true);
+    assert.equal(job().status, "CANCELLING");
+    assert.equal(t1.status, "CANCELLED", "la ville qui n'a rien payé est annulée");
+    // Bail expiré : la ville payée est enregistrée en mode arrêt
+    await runDiscoveryWorker({ now: () => new Date(Date.now() + TASK_LEASE_MS + 1000) });
+    assert.equal(maps.calls.length, paid, "aucune nouvelle recherche");
+    assert.equal(t0.status, "CANCELLED");
+    assert.ok(prospects().length > 0, "résultats payés enregistrés");
+    assert.ok(inCampaign("c1").length > 0, "et rattachés à la campagne");
+    assert.ok((db._tables.discoveryQuery ?? []).length > 0, "les recherches finies sont mémorisées");
+    assert.equal(job().status, "CANCELLED");
+  } finally {
+    maps.restore();
+  }
+});
+
+test("erreur de base APRÈS l'enregistrement d'une ville : jamais rouverte (rejets écrits une seule fois)", async () => {
+  reset();
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    db._failOnce["discoveryTask.findMany"] = new Error("Connection terminated unexpectedly");
+    await runDiscoveryWorker();
+    assert.equal(db._failOnce["discoveryTask.findMany"], undefined, "la panne a bien eu lieu");
+    assert.equal(tasks()[0].status, "DONE");
+    assert.equal(job().status, "DONE");
+    const rej = db._tables.discoveryRejection ?? [];
+    assert.ok(rej.length > 0);
+    assert.equal(new Set(rej.map((r) => `${r.companyName}|${r.stage}`)).size, rej.length, "aucun rejet en double");
+    assert.equal(job().newCount, prospects().length, "compteurs rattrapés à la finalisation");
+  } finally {
+    maps.restore();
+  }
+});
+
+test("reprise d'une ville : une entreprise retrouvée deux fois (même téléphone) n'est comptée qu'une fois", async () => {
+  reset();
+  const maps = installFakeMaps(world);
+  try {
+    await enqueueDiscovery({ workspaceId: "ws", city: "Drummondville", target: 500, start: false });
+    const search = await searchCity(cityCtx());
+    const first = search.results.find((r) => r.phone && (r.reviewCount ?? 0) >= 25)!;
+    search.results.push({ ...first, companyName: `${first.companyName} (2e fiche)`, placeId: "place_double" });
+    const a = await processCity(cityCtx(), search, { batchId: "b-retry" });
+    const b = await processCity(cityCtx(), search, { batchId: "b-retry" });
+    assert.ok(a.created.length > 0);
+    assert.equal(b.created.length, a.created.length, "2e passage : mêmes nouveaux, sans doublon");
+    assert.equal(new Set(b.created).size, b.created.length);
+  } finally {
+    maps.restore();
+  }
 });
 
 run("Découverte — file persistante");

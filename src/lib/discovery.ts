@@ -737,6 +737,8 @@ export interface QueryStat {
   relevantNew: number;
   pages: number;
   error?: string;
+  /** Interrompue par un arrêt (« Arrêter », clé refusée) : pages suivantes peut-être manquantes, jamais mémorisée */
+  truncated?: boolean;
 }
 
 export interface CitySearch {
@@ -810,9 +812,21 @@ function findExisting(idx: ExistingIndex, r: SearchResult): Existing | null {
   return null;
 }
 
-/** Prospect déjà dans la liste pour ce résultat (identifiant Google, nom + ville, téléphone ou site) : repêchage. */
+/**
+ * Repêchage : la MÊME entreprise est-elle déjà dans la liste ? Identité stricte (identifiant Google, sinon nom + ville) ;
+ * un téléphone ou un site partagé ne suffit pas (deux entreprises d'un même propriétaire restent distinctes).
+ * Un prospect actif passe avant un archivé.
+ */
 export async function findExistingProspect(workspaceId: string, r: SearchResult): Promise<Existing | null> {
-  return findExisting(await loadExisting(workspaceId), r);
+  const or: Prisma.ProspectWhereInput[] = [{ companyName: { equals: r.companyName.trim(), mode: "insensitive" }, city: { equals: r.city || "", mode: "insensitive" } }];
+  if (r.placeId) or.unshift({ googlePlaceId: r.placeId });
+  const rows = await prisma.prospect.findMany({
+    where: { workspaceId, OR: or },
+    select: { id: true, archivedAt: true, importBatchId: true },
+    take: 5,
+  });
+  const pick = rows.find((p) => !p.archivedAt) ?? rows[0];
+  return pick ? { id: pick.id, archived: !!pick.archivedAt, batchId: pick.importBatchId ?? null } : null;
 }
 
 // ─── Pertinence (partagée par l'arrêt anticipé et les filtres) ───
@@ -907,16 +921,17 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const toRun: PlannedQuery[] = [];
   const cap = ctx.settings.maxQueriesPerCity ?? DEFAULT_QUERIES_PER_CITY;
   let mainCount = 0;
+  let capped = 0;
   for (const q of planned) {
     const recent = ctx.memory?.recent.get(queryKey(q.query));
     if (recent) { skipped.push({ query: q.query, prospectIds: recent }); continue; }
     if (q.kind === "main") {
-      if (mainCount >= cap) continue;
+      if (mainCount >= cap) { capped++; continue; }
       mainCount++;
     }
     toRun.push(q);
   }
-  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: 0, pages: {}, complete: false };
+  const out: CitySearch = { results: [], queries: [], skipped, records: 0, avoided: capped, pages: {}, complete: false };
   if (toRun.length === 0) { out.complete = true; return out; }
 
   const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
@@ -1009,12 +1024,19 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       let lastRel = absorb(page1, 0, first.cached);
       let last = page1;
       // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
-      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll && !enough() &&
+      // (la cible n'arrête PAS une recherche commencée : la mémoire la croirait finie et ses pages suivantes seraient perdues)
+      while (ctx.plan.adaptiveDepth && isOutscraper && q.kind === "main" && !skipUnsupported && !stopAll &&
              last.length >= PAGE_SIZE && lastRel / last.length >= DEEPEN_MIN_RATIO && stat.received < MAX_DEPTH) {
         const skip = stat.received;
         const next = await fetchPage(q, { limit: PAGE_SIZE, skip });
         if (!next) break;
-        if (next.rs.length === 0) { if (!next.cached) out.records += 1; break; }
+        // Bail prolongé entre les pages (une page « en attente » peut prendre plusieurs minutes)
+        await ctx.onPhase?.(`Recherches Google Maps… (${done}/${total})`);
+        if (next.rs.length === 0) {
+          if (!next.cached) out.records += 1;
+          out.pages![pageKey(q.query, skip)] = [out.results.length, out.results.length]; // page vide gardée : pas repayée à la reprise
+          break;
+        }
         if ((next.rs[0].placeId && next.rs[0].placeId === page1[0]?.placeId) || next.rs[0].companyName === page1[0]?.companyName) {
           skipUnsupported = true; // l'API a renvoyé la même page : on ne repaiera plus de pages suivantes
           console.warn("[discovery] skipPlaces ignoré par Outscraper : pages suivantes désactivées");
@@ -1028,6 +1050,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       stat.error = (error instanceof Error ? error.message : String(error)).slice(0, 300);
       console.error(`[discovery] recherche « ${q.query} » en échec :`, stat.error);
     } finally {
+      if (stopAll) stat.truncated = true;
       done++;
       out.queries.push(stat);
       await ctx.onPhase?.(`Recherches Google Maps… (${done}/${total})`);
@@ -1205,11 +1228,16 @@ export async function processCity(
   const seenSites = new Set<string>();
   for (const r of unique) {
     const ex = findExisting(existing, r);
-    if (ex && opts.jobProspectIds?.has(ex.id)) { drop("deja_dans_cette_decouverte"); continue; }
-    // Créé par CETTE découverte lors d'un essai interrompu (redémarrage) : il reste « nouveau »
+    if (ex && opts.jobProspectIds?.has(ex.id)) {
+      drop("deja_dans_cette_decouverte");
+      keptResults.push({ r, prospectId: ex.id }); // la mémoire de la recherche garde ce qu'elle a apporté
+      continue;
+    }
+    // Créé par CETTE découverte lors d'un essai interrompu (redémarrage) : il reste « nouveau » (une seule fois)
     if (ex && !ex.archived && opts.batchId && ex.batchId === opts.batchId) {
-      out.created.push(ex.id);
       keptResults.push({ r, prospectId: ex.id });
+      if (out.created.includes(ex.id)) { drop("meme_tel_ou_site"); continue; }
+      out.created.push(ex.id);
       out.kept.push({ name: r.companyName, phone: r.phone, city: r.city, searchCity: r.searchCity, website: r.website, placeId: r.placeId, prospectId: ex.id, known: false });
       continue;
     }
@@ -1335,7 +1363,8 @@ export async function processCity(
   // Ce que chaque recherche a apporté (mémoire : une recherche refaite dans 30 jours réutilise ces prospects)
   const byQuery = new Map<string, string[]>();
   for (const { r, prospectId } of keptResults) for (const q of r._queries ?? []) byQuery.set(q, [...(byQuery.get(q) ?? []), prospectId]);
-  out.perQuery = search.queries.filter((q) => !q.error && !failedQueries.has(q.query)).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
+  out.perQuery = search.queries.filter((q) => !q.error && !q.truncated && !failedQueries.has(q.query)).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
+  out.created = [...new Set(out.created)];
   out.known = [...new Set(out.known)];
   return out;
 }

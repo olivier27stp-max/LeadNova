@@ -576,6 +576,8 @@ export default function ProspectsPage() {
 
   // Debounce search for server fetch only (local filter uses searchQuery directly)
   const searchTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // Effacement différé du bilan de la dernière découverte (annulé si une nouvelle commence)
+  const discoverClearRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => {
     searchTimerRef.current = setTimeout(() => {
       setDebouncedSearch(searchQuery);
@@ -1008,6 +1010,7 @@ export default function ProspectsPage() {
   async function handleDiscover(city: string, count?: number) {
     const targetCount = count || discoverTarget;
     setActionLoading("discover");
+    clearTimeout(discoverClearRef.current);
     setDiscoverProgress({ status: "running", target: targetCount, found: 0, newCount: 0, filteredOut: 0, currentCity: "...", round: 1, startedAt: Date.now(), totalCities: 1, completedCities: 0 });
     startProgressPolling();
 
@@ -1052,7 +1055,8 @@ export default function ProspectsPage() {
       setDiscoverProgress({ status: finalStatus, target: targetCount, found: data.total || data.found || 0, newCount: data.new || 0, filteredOut: rejectedCount, currentCity: "", round: data.rounds || 1, startedAt: discoverProgress?.startedAt || Date.now(), totalCities: discoverProgress?.totalCities || 1, completedCities: discoverProgress?.totalCities || 1 });
       fetchProspects();
       // Bilan affiché 5 s ; 2 min s'il y a des rejets (lien « Voir les entreprises rejetées »)
-      setTimeout(() => setDiscoverProgress(null), rejectedCount > 0 ? 120_000 : 5000);
+      clearTimeout(discoverClearRef.current);
+      discoverClearRef.current = setTimeout(() => setDiscoverProgress(null), rejectedCount > 0 ? 120_000 : 5000);
       // 0 nouveau prospect : dire pourquoi au lieu d'un « terminé » muet
       if (!data.cancelled && (data.new || 0) === 0 && !data.attachedKnown) {
         const diag = data.diagnostics as { queriesAttempted?: number; queriesFailed?: number; queriesSkipped?: number; errors?: string[] } | undefined;

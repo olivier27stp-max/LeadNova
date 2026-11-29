@@ -855,6 +855,9 @@ model EnrichmentJobItem {
 }
 
 // ─── Découverte : file de travail persistante (survit aux redémarrages et aux déploiements) ───
+/// Index unique PARTIEL (migration SQL seulement, Prisma ne sait pas l'écrire) : un seul travail actif par espace —
+/// "discovery_jobs_one_active_per_workspace" ON ("workspaceId") WHERE status IN ('RUNNING','CANCELLING','FINALIZING').
+/// Ne pas utiliser « prisma db push » / « migrate dev » sur ce modèle sans le recréer.
 model DiscoveryJob {
   id           String    @id @default(cuid())
   workspaceId  String

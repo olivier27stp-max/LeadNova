@@ -67,7 +67,15 @@ export function createFakePrisma() {
       if ("lt" in c && (v == null || !((v as Date) < (c.lt as Date)))) return false;
       if ("gte" in c && (v == null || !((v as Date) >= (c.gte as Date)))) return false;
       if ("lte" in c && (v == null || !((v as Date) <= (c.lte as Date)))) return false;
-      if ("not" in c && (v ?? null) === c.not) return false;
+      if ("equals" in c) {
+        const ci = c.mode === "insensitive" && typeof v === "string" && typeof c.equals === "string";
+        if (ci ? (v as string).toLowerCase() !== (c.equals as string).toLowerCase() : (v ?? null) !== (c.equals === Prisma.DbNull ? null : c.equals ?? null)) return false;
+      }
+      // Comme en SQL : « not » écarte aussi les NULL (sauf « not: DbNull », qui garde les valeurs non nulles)
+      if ("not" in c) {
+        if (c.not === Prisma.DbNull || c.not === null) { if (v == null) return false; }
+        else if (v == null || v === c.not) return false;
+      }
       if ("startsWith" in c && !(typeof v === "string" && v.startsWith(c.startsWith as string))) return false;
       return true;
     }
@@ -76,7 +84,9 @@ export function createFakePrisma() {
 
   function match(model: string, row: Row, where: Row = {}): boolean {
     for (const [k, cond] of Object.entries(where)) {
-      if (COMPOUND[k]) {
+      if (k === "OR") {
+        if (!(cond as Row[]).some((sub) => match(model, row, sub))) return false;
+      } else if (COMPOUND[k]) {
         for (const f of COMPOUND[k]) if (!matchValue(row[f], (cond as Row)[f])) return false;
       } else if (k === "prospect" && model !== "prospect") {
         const p = t("prospect").find((x) => x.id === row.prospectId);
@@ -103,9 +113,14 @@ export function createFakePrisma() {
 
   /** Panne simulée : `_failures["discoveryQuery.findMany"] = new Error(...)` fait échouer cet appel (jusqu'à suppression). */
   const failures: Record<string, Error | undefined> = {};
+  /** Panne d'un seul appel : `_failOnce["discoveryTask.findMany"] = new Error(...)` */
+  const failOnce: Record<string, Error | undefined> = {};
   // Sans « async » ajouté : même enchaînement de micro-tâches que sans le garde (les tests de concurrence en dépendent)
-  const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> =>
-    failures[key] ? Promise.reject(failures[key]) : fn(...a);
+  const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
+    const once = failOnce[key];
+    if (once) { delete failOnce[key]; return Promise.reject(once); }
+    return failures[key] ? Promise.reject(failures[key]) : fn(...a);
+  };
 
   function model(name: string) {
     const findMany = async (args: { where?: Row; orderBy?: Row; take?: number; select?: Row; include?: Row } = {}) => {
@@ -197,12 +212,13 @@ export function createFakePrisma() {
     get(_target, prop: string) {
       if (prop === "_tables") return tables;
       if (prop === "_failures") return failures;
+      if (prop === "_failOnce") return failOnce;
       if (prop === "then") return undefined;
       if (prop === "$executeRaw") return async () => 0;
       return model(prop);
     },
   });
-  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined> };
+  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined> };
 }
 
 /** Installe le faux client : le proxy de src/lib/db.ts lit globalThis.prisma au premier accès. */
