@@ -131,6 +131,7 @@ export function CallPanel({
                 : dialer.state === "dialing" ? "Ça sonne…" : dialer.state === "in-call" ? "En ligne" : "Appel terminé."}
             </p>
           )}
+          {onThisNumber && dialer.error && <p className="mt-1 text-[11px] text-danger">{dialer.error}</p>}
           {/* Commandes d'appel */}
           <div className="mt-2.5 flex gap-1.5">
             <button disabled={!dialer.controls || !live} onClick={dialer.toggleMute} title={controlsTitle} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 text-xs text-foreground-secondary hover:bg-card disabled:opacity-40">

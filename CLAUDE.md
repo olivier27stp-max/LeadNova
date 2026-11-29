@@ -52,6 +52,9 @@ src/lib/sending-ramp.ts  — Montée progressive (pur) : paliers 5/10/15/20 par 
 src/lib/sending-ramp-server.ts — Passage quotidien des paliers (tâche horaire + premier envoi du jour), redescente d'un palier max 1×/7 jours + alerte Slack (sending_guardrail) ; max par jour des campagnes = somme des paliers des boîtes non en pause, ou Campaign.maxPerDayOverride si plus bas (maxPerDay ignoré) ; DAILY_EMAIL_LIMIT ignoré s'il est ≤ 100
 src/lib/warmup.ts        — Préchauffage INTERNE désactivé (INTERNAL_WARMUP_ENABLED = false) : préchauffage par un service externe ; aucune tâche planifiée, code conservé
 src/lib/compliance.ts    — LCAP : adresse postale complète obligatoire (envoi, activation, planification bloqués sinon)
+src/components/calls/dialer.ts — Dialer de la page Appels : Twilio Voice SDK dans le navigateur (jeton GET /api/twilio/token, utilisateurs connectés, identité = id utilisateur, 1 h) ; repli tel: si Twilio n'est pas configuré
+src/lib/twilio.ts        — Webhooks Twilio : signature X-Twilio-Signature vérifiée contre l'URL PUBLIQUE https://leadnova.one (pas l'URL interne Railway), 403 sinon ; POST /api/twilio/voice (sortant, +1 NANP seulement, afficheur TWILIO_PHONE_NUMBER) et /api/twilio/incoming (transfert à TWILIO_FORWARD_TO) ; les deux publiques dans src/middleware.ts
+src/lib/phone.ts         — toE164 / isNanpE164 (numéros +1 seulement)
 src/lib/call-options.ts  — Listes du journal d'appels (résultat, qui, outil, objection, étape, raison de perte)
 src/lib/sales-stages.ts  — Étapes du pipeline (réponse positive → setting call → closing call → inscrit → payant / perdu) ; clés DEMO_* = closing call, TRIAL = inscrit
 src/lib/sales-pipeline.ts — setSalesStage / advanceSalesStage : seule façon de changer Prospect.salesStage (historique daté dans activity_logs « sales_stage », metadata { from, to })
@@ -79,6 +82,8 @@ SERPER_API_KEY          — Alternative search
 OPENAI_API_KEY          — Whisper transcription + keyword expansion
 SMTP_HOST/USER/PASS     — Email sending
 SMTP_FROM               — Sender address
+TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_API_KEY_SID, TWILIO_API_KEY_SECRET,
+TWILIO_TWIML_APP_SID, TWILIO_PHONE_NUMBER, TWILIO_FORWARD_TO — Dialer (Railway seulement, jamais dans le code)
 ```
 
 ## Coding Rules (enforced)
