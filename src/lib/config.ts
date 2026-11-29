@@ -1,7 +1,12 @@
-export const DAILY_EMAIL_LIMIT = parseInt(
-  process.env.DAILY_EMAIL_LIMIT || "100",
-  10
-);
+/**
+ * Plafond de sécurité global (courriels / jour / espace de travail), seulement si DAILY_EMAIL_LIMIT est défini
+ * ET dépasse 100. La vraie limite est la somme des paliers des boîtes d'envoi (sending-ramp).
+ * Une ancienne valeur de 100 ou moins est ignorée (elle empêchait d'atteindre 120 / jour).
+ */
+export function dailyEmailCeiling(env: string | undefined = process.env.DAILY_EMAIL_LIMIT): number | null {
+  const v = parseInt(env || "", 10);
+  return Number.isFinite(v) && v > 100 ? v : null;
+}
 
 export const DAILY_DISCOVERY_LIMIT = Infinity;
 

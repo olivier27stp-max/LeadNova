@@ -1,5 +1,5 @@
 /**
- * Préchauffage externe : plafond de prospection des boîtes en préchauffage, aucun passage automatique
+ * Préchauffage externe : limite de prospection (palier de la montée ou limite fixe), aucun passage automatique
  * en « ACTIVE », compteur de jours du Québec, préchauffage interne désactivé, pixel d'ouverture optionnel.
  * Run with: npx tsx tests/warmup-limits.integration.test.ts
  */
@@ -52,18 +52,17 @@ function seed(boxes: Record<string, unknown>[], automation: Record<string, unkno
 
 // ─── Limite effective ───
 
-test("limite effective : préchauffage = min(plafond, limite/jour), 0 = aucune, active = limite/jour", () => {
-  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 30, warmupProspectLimit: 5 }), 5);
-  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 3, warmupProspectLimit: 10 }), 3);
-  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 30, warmupProspectLimit: 0 }), 0);
-  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 30 }), 5, "défaut 5");
-  assert.equal(effectiveProspectLimit({ status: "ACTIVE", dailyLimit: 30, warmupProspectLimit: 0 }), 30);
-  assert.equal(effectiveProspectLimit({ status: "PAUSED", dailyLimit: 30 }), 0);
+test("limite effective : palier de la montée (5 au départ), limite fixe si montée manuelle, 0 en pause", () => {
+  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 30 }), 5, "palier 1 par défaut");
+  assert.equal(effectiveProspectLimit({ status: "ACTIVE", dailyLimit: 30, rampLevel: 3 }), 15);
+  assert.equal(effectiveProspectLimit({ status: "WARMING", dailyLimit: 30, rampEnabled: false }), 30, "limite fixe");
+  assert.equal(effectiveProspectLimit({ status: "ACTIVE", dailyLimit: 0, rampEnabled: false }), 0, "0 = aucune campagne");
+  assert.equal(effectiveProspectLimit({ status: "PAUSED", dailyLimit: 30, rampLevel: 4 }), 0);
 });
 
 // ─── Rotation ───
 
-test("préchauffage, plafond 5 (limite/jour 30) : 5 envois puis plus rien", async () => {
+test("palier 1 (limite fixe 30 ignorée) : 5 envois puis plus rien", async () => {
   seed([box("a", { dailyLimit: 30 })]);
   for (let i = 0; i < 5; i++) {
     const acc = await getNextSendingAccount("ws");
@@ -75,9 +74,9 @@ test("préchauffage, plafond 5 (limite/jour 30) : 5 envois puis plus rien", asyn
 });
 
 test("boîte à 0 : sautée, la suivante prend le relais ; toutes à 0 → aucune boîte", async () => {
-  seed([box("zero", { warmupProspectLimit: 0 }), box("b", { lastUsedAt: new Date() })]);
+  seed([box("zero", { rampEnabled: false, dailyLimit: 0 }), box("b", { lastUsedAt: new Date() })]);
   assert.equal((await getNextSendingAccount("ws"))?.id, "b");
-  seed([box("z1", { warmupProspectLimit: 0 }), box("z2", { warmupProspectLimit: 0 })]);
+  seed([box("z1", { rampEnabled: false, dailyLimit: 0 }), box("z2", { rampEnabled: false, dailyLimit: 0 })]);
   assert.equal(await getNextSendingAccount("ws"), null);
   assert.equal(await hasSendingCapacity("ws"), false);
   const r = await sendEmail("p1", "Lume", "Bonjour", "c1");

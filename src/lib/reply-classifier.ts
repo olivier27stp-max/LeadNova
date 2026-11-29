@@ -117,7 +117,8 @@ export async function recordReplyClassification(
         replyMessageId: meta.messageId ?? null,
         // Un rebond n'est pas une réponse ; un désabonnement arrête les relances partout
         ...(result.category === "bounce" ? { bounce: true, replyReceived: false } : {}),
-        ...(result.category === "unsubscribe" ? { unsubscribed: true } : {}),
+        // « non merci » : liste noire (LCAP) mais ne compte pas dans le garde-fou des désabonnements (source « reply »)
+        ...(result.category === "unsubscribe" ? { unsubscribed: true, unsubscribeSource: "reply" } : {}),
       },
       select: { campaignId: true },
     });

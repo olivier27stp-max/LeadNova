@@ -60,6 +60,8 @@ interface Campaign {
   followUpBody: string | null;
   followUps: FollowUpItem[];
   maxPerDay: number;
+  maxPerDayOverride?: number | null;
+  dailyMax?: { max: number; auto: number; override: number | null };
   delayMinSeconds: number;
   delayMaxSeconds: number;
   sentToday: number;
@@ -655,6 +657,25 @@ export default function CampaignDetailPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  // Max par jour : vide = automatique (somme des paliers des boîtes), sinon valeur manuelle
+  async function handleSaveMaxPerDay(raw: string) {
+    if (!campaign) return;
+    const v = raw.trim() === "" ? null : Math.max(0, Math.round(Number(raw) || 0));
+    if (v === (campaign.maxPerDayOverride ?? null)) return;
+    const res = await fetch(`/api/campaigns/${campaignId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ maxPerDayOverride: v }),
+    });
+    if (!res.ok) {
+      showToast("Erreur lors de l'enregistrement du max par jour", "error");
+      return;
+    }
+    const auto = campaign.dailyMax?.auto ?? 0;
+    setCampaign((prev) => prev ? { ...prev, maxPerDayOverride: v, dailyMax: { auto, override: v, max: v === null ? auto : Math.min(v, auto) } } : prev);
+    showToast(v === null ? `Max par jour : automatique (${auto})` : `Max par jour : ${Math.min(v, auto)}`, "success");
   }
 
   async function handleToggleStatus() {
@@ -1281,6 +1302,26 @@ export default function CampaignDetailPage() {
             <Badge variant={statusVariantMap[campaign.status] || "default"}>
               {campaign.status}
             </Badge>
+          </div>
+          <div className="flex items-center gap-2 mt-1 text-xs text-foreground-muted">
+            <span>
+              Max par jour :{" "}
+              {campaign.maxPerDayOverride == null
+                ? <>auto (<span className="font-mono text-foreground">{campaign.dailyMax?.auto ?? "…"}</span>)</>
+                : <span className="font-mono text-foreground">{campaign.dailyMax?.max ?? campaign.maxPerDayOverride}</span>}
+            </span>
+            <input
+              key={String(campaign.maxPerDayOverride ?? "auto")}
+              type="number"
+              min={0}
+              defaultValue={campaign.maxPerDayOverride ?? ""}
+              placeholder="auto"
+              onBlur={(e) => handleSaveMaxPerDay(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+              className="w-16 h-6 rounded border border-border bg-input px-1.5 font-mono text-foreground"
+              title="Vide = automatique (somme des paliers des boîtes d'envoi qui ne sont pas en pause). Une valeur plus basse limite cette campagne."
+              aria-label="Max par jour (vide = automatique)"
+            />
           </div>
         </div>
         <div className="flex gap-2">

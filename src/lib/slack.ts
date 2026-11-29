@@ -106,6 +106,23 @@ export function buildSlackMessage(m: SlackMessageInput) {
   return { text: `${title} — ${m.companyName}`, blocks };
 }
 
+/** Alerte garde-fou d'envoi : boîte bloquée (et redescendue d'un palier) — rebonds, plainte ou désabonnements. */
+export function buildGuardrailSlackMessage(m: { mailbox: string; reason: string; fromLimit: number; toLimit: number; demoted: boolean; link: string }) {
+  const title = "⚠️ Garde-fou d'envoi déclenché";
+  const action = m.demoted
+    ? `Palier redescendu : ${m.fromLimit} → ${m.toLimit} / jour`
+    : `Palier maintenu à ${m.toLimit} / jour (pas de montée)`;
+  return {
+    text: `${title} — ${m.mailbox} : ${m.reason}`,
+    blocks: [
+      { type: "header", text: { type: "plain_text", text: title, emoji: true } },
+      { type: "section", fields: [field("Boîte d'envoi", m.mailbox), field("Raison (7 derniers jours)", m.reason)] },
+      { type: "context", elements: [{ type: "mrkdwn", text: escapeSlack(action) }] },
+      { type: "actions", elements: [{ type: "button", text: { type: "plain_text", text: "Ouvrir les comptes email" }, url: m.link }] },
+    ],
+  };
+}
+
 export function buildSlackTestMessage(link: string) {
   return {
     text: "✅ Test LeadNova : la connexion Slack fonctionne",

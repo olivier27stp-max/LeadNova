@@ -187,7 +187,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     // Only allow safe fields
-    const allowedFields = ["name", "status", "emailSubject", "emailBody", "followUpSubject", "followUpBody", "maxPerDay", "delayMinSeconds", "delayMaxSeconds", "requireApproval"];
+    const allowedFields = ["name", "status", "emailSubject", "emailBody", "followUpSubject", "followUpBody", "maxPerDay", "maxPerDayOverride", "delayMinSeconds", "delayMaxSeconds", "requireApproval"];
     const safeData: Record<string, unknown> = {};
     for (const key of allowedFields) {
       if (data[key] !== undefined) safeData[key] = data[key];

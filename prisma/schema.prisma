@@ -240,6 +240,7 @@ model EmailActivity {
   replyReceived   Boolean   @default(false)
   bounce          Boolean   @default(false)
   unsubscribed    Boolean   @default(false)
+  unsubscribeSource String?   // link (lien / List-Unsubscribe en un clic) | reply (« non merci ») | complaint
   isFollowUp      Boolean   @default(false)
   followUpIndex   Int       @default(0)
   gmailMessageId  String?
@@ -298,7 +299,8 @@ model Campaign {
   followUpSubject     String?
   followUpBody        String?
   followUps           Json           @default("[]")
-  maxPerDay           Int            @default(30)
+  maxPerDay           Int            @default(30)   // ancien champ, jamais appliqué : ignoré
+  maxPerDayOverride   Int?                          // null = automatique (somme des paliers) ; valeur plus basse à la main
   delayMinSeconds     Int            @default(120)
   delayMaxSeconds     Int            @default(300)
   sentToday           Int            @default(0)
@@ -692,8 +694,17 @@ model EmailAccount {
   status          EmailAccountStatus @default(WARMING)
   warmupStartedAt DateTime?
   warmupDayNumber Int                @default(0)
-  // Prospection max par jour pendant le préchauffage (externe) ; 0 = aucune campagne
+  // Ancien plafond de préchauffage (remplacé par les paliers ; conservé, plus utilisé)
   warmupProspectLimit Int            @default(5)
+
+  // Montée progressive (paliers 5 → 10 → 15 → 20 / jour, 7 jours chacun, date du Québec)
+  rampEnabled       Boolean          @default(true)  // false = limite fixe à la main (dailyLimit)
+  rampLevel         Int              @default(1)     // 1..4
+  rampDaysAtLevel   Int              @default(0)     // jours (Québec) passés au palier actuel
+  rampLastTickDate  String?                          // dernier jour (YYYY-MM-DD, Québec) compté
+  rampStartedAt     DateTime?                        // premier envoi de campagne de la boîte
+  rampBlockedReason String?                          // garde-fou déclenché (rebonds, plainte, désabonnements)
+  rampLastDemotedAt String?                          // dernière descente (YYYY-MM-DD) : au plus 1 par 7 jours
 
   // Health
   bounceCount     Int                @default(0)
@@ -756,7 +767,7 @@ model SlackNotification {
   id          String    @id @default(cuid())
   workspaceId String
   dedupeKey   String
-  event       String    // positive_reply | reply | unsubscribe | manual_positive
+  event       String    // positive_reply | reply | unsubscribe | manual_positive | sending_guardrail
   prospectId  String?
   campaignId  String?
   activityId  String?

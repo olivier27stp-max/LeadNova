@@ -64,7 +64,8 @@ export async function POST(
       // Mark this activity as unsubscribed
       await prisma.emailActivity.update({
         where: { id: activityId },
-        data: { unsubscribed: true },
+        // Lien de désabonnement ou List-Unsubscribe en un clic : compte dans le garde-fou des paliers
+        data: { unsubscribed: true, unsubscribeSource: activity.unsubscribed ? activity.unsubscribeSource ?? "link" : "link" },
       });
 
       // Add to blacklist so no future emails are sent

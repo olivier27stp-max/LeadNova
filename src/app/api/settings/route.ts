@@ -76,6 +76,8 @@ const DEFAULT_SETTINGS = {
     skipWeekends: true,
     // Pixel de suivi des ouvertures : désactivé par défaut (clics et désabonnement fonctionnent toujours)
     trackOpens: false,
+    // Pause des Fêtes : aucun envoi de campagne et les paliers ne progressent pas (JJ/MM, inclusivement, date du Québec)
+    holidayPause: { enabled: true, from: "22/12", to: "04/01" },
   },
   targeting: {
     keywords: [],

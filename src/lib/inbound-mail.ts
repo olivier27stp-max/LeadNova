@@ -98,6 +98,11 @@ const BOUNCE_SENDERS = /mailer-daemon|postmaster|mail-daemon|mailerdaemon/i;
 const BOUNCE_SUBJECTS =
   /delivery status notification|undeliverable|undelivered|returned mail|delivery fail|mail delivery failed|failure notice|non remis|non livré|échec de (la )?(livraison|remise)|delivery has failed|could not be delivered/i;
 
+/** Plainte pour pourriel (ARF : multipart/report; report-type=feedback-report) — Yahoo, Microsoft… (Gmail n'en envoie pas). */
+export function isComplaintReport(contentType?: string | null): boolean {
+  return !!contentType && /multipart\/report/i.test(contentType) && /feedback-report/i.test(contentType);
+}
+
 export function isBounceMessage(from: string, subject: string, contentType?: string | null): boolean {
   if (contentType && /multipart\/report/i.test(contentType) && /delivery-status/i.test(contentType)) return true;
   return BOUNCE_SENDERS.test(from) || BOUNCE_SUBJECTS.test(subject);
