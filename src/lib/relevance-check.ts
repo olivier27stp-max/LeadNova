@@ -21,7 +21,11 @@ interface RelevanceInput {
   companyName: string;
   website?: string;
   googleCategory?: string;
+  /** Catégorie principale Google (les mots bloqués ne regardent qu'elle, pas les catégories secondaires) */
+  mainCategory?: string;
   searchKeyword: string;
+  /** Catégorie générique (« Entrepreneur général ») : le métier doit être prouvé par le site ou le nom, pas par la catégorie */
+  strictTrade?: boolean;
 }
 
 interface RelevanceResult {
@@ -233,7 +237,8 @@ function checkSingleRelevance(
   // Nom de l'entreprise, catégorie Google et adresse du site seulement, en mot entier.
   // Avant : n'importe où dans le texte du site, en sous-chaîne → « bâtiment » rejetait presque tous
   // les entrepreneurs québécois (« Régie du bâtiment du Québec » / licence RBQ affichée sur le site).
-  const identityText = `${input.companyName} ${input.googleCategory || ""}`;
+  // Catégorie PRINCIPALE seulement : une catégorie secondaire (« Fournisseur de matériaux de construction ») ne bloque plus un couvreur
+  const identityText = `${input.companyName} ${input.mainCategory ?? input.googleCategory ?? ""}`;
   for (const blocked of config.blockedKeywords) {
     if (containsWholePhraseFolded(identityText, blocked)) {
       return { relevant: false, reason: `Mot bloqué trouvé: "${blocked}"` };
@@ -287,7 +292,7 @@ function checkSingleRelevance(
 
       if (!wordMatch) {
         // Also check company name + Google category
-        const nameIndustry = `${nameLower} ${(input.googleCategory || "").toLowerCase()}`;
+        const nameIndustry = `${nameLower} ${input.strictTrade ? "" : (input.googleCategory || "").toLowerCase()}`;
         const nameMatch = allPositiveKeywords.some((kw) => {
           const words = extractWords(kw);
           return words.some((w) => w.length > 3 && nameIndustry.includes(w));
@@ -300,7 +305,7 @@ function checkSingleRelevance(
     }
   } else if (!siteText || siteText.length <= 200) {
     // No site content — check name + Google category only
-    const nameIndustry = `${nameLower} ${(input.googleCategory || "").toLowerCase()}`;
+    const nameIndustry = `${nameLower} ${input.strictTrade ? "" : (input.googleCategory || "").toLowerCase()}`;
     const nameMatch = allPositiveKeywords.some((kw) => {
       const words = extractWords(kw);
       return words.some((w) => w.length > 3 && nameIndustry.includes(w));

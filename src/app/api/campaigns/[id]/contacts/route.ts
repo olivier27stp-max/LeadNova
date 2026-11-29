@@ -49,6 +49,7 @@ export async function GET(
         companyName: true,
         email: true,
         city: true,
+        searchCity: true,
         status: true,
         contactType: true,
         leadScore: true,

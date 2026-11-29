@@ -61,7 +61,6 @@ export async function GET(request: NextRequest) {
     if (workspaceId) where.workspaceId = workspaceId;
     if (status) where.status = status;
     if (tag) where.tags = { has: tag };
-    if (city) where.city = { equals: city, mode: "insensitive" };
     if (source) where.source = source;
     if (contactType) where.contactType = contactType;
     if (emailStatus === "unknown") where.OR = [{ emailStatus: "unknown" }, { emailStatus: null }];
@@ -98,6 +97,8 @@ export async function GET(request: NextRequest) {
     else if (reviews === "large") where.reviewCount = { gt: 300 };
     // Conditions combinées en AND (pour ne pas écraser les OR de la recherche)
     const extraConditions: Record<string, unknown>[] = [];
+    // Ville ciblée OU municipalité : un prospect de Saint-Nicéphore apparaît sous Drummondville
+    if (city) extraConditions.push({ OR: [{ city: { equals: city, mode: "insensitive" } }, { searchCity: { equals: city, mode: "insensitive" } }] });
     if (reviews === "small") extraConditions.push({ OR: [{ reviewCount: null }, { reviewCount: { lt: 20 } }] });
     if (reach === "email_real") extraConditions.push({ email: { not: null } }, { NOT: { email: "" } }, { emailGuessed: false });
     else if (reach === "email_guessed") extraConditions.push({ email: { not: null } }, { emailGuessed: true });
@@ -195,6 +196,7 @@ export async function GET(request: NextRequest) {
         id: true,
         companyName: true,
         city: true,
+        searchCity: true,
         email: true,
         phone: true,
         website: true,

@@ -6,6 +6,7 @@ import { processSlackQueue } from "./slack-notifications";
 import { QUEBEC_TZ } from "./quebec-time";
 import { advanceRamps } from "./sending-ramp-server";
 import { kickWorker } from "./enrichment-queue";
+import { kickDiscoveryWorker } from "./discovery-queue";
 
 // Toutes les tâches suivent l'heure du Québec (le serveur Railway tourne en UTC)
 const CRON_OPTIONS = { timezone: QUEBEC_TZ };
@@ -19,6 +20,10 @@ export function startScheduler() {
   // Enrichissement (file persistante en base) — reprise au démarrage (après un déploiement), puis chaque minute
   setTimeout(() => kickWorker(), 20_000);
   cron.schedule("* * * * *", () => kickWorker(), CRON_OPTIONS);
+
+  // Découverte (file persistante en base) — reprise au démarrage, puis chaque minute
+  setTimeout(() => kickDiscoveryWorker(), 25_000);
+  cron.schedule("* * * * *", () => kickDiscoveryWorker(), CRON_OPTIONS);
 
   // Scheduled emails — every minute
   cron.schedule("* * * * *", async () => {

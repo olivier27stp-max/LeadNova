@@ -19,6 +19,7 @@ import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { ToastContainer } from "@/components/ui/toast";
 import { Skeleton } from "@/components/ui/skeleton";
+import { DiscoveryBenchmark } from "@/components/DiscoveryBenchmark";
 import {
   Building2,
   Mail,
@@ -166,6 +167,8 @@ interface Settings {
     maxReviews?: number;
     companyAge?: string;
     maxQueriesPerCity?: number;
+    autoTerms?: boolean;
+    wideSearch?: boolean;
   };
   subscription: {
     plan: "starter" | "growth" | "pro";
@@ -4559,7 +4562,45 @@ export default function SettingsPage() {
                     Refaire toutes les recherches
                   </button>
                 </div>
+                <label className="flex items-start gap-2 mt-3 text-sm text-foreground-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={settings.targeting.autoTerms !== false}
+                    onChange={(e) => {
+                      setSettings({ ...settings, targeting: { ...settings.targeting, autoTerms: e.target.checked } });
+                      setHasUnsaved(true);
+                    }}
+                  />
+                  <span>
+                    Ajouter les catégories Google du métier (recommandé)
+                    <span className="block text-xs text-muted">
+                      Ex. pour « toiture » : « Entrepreneur en toiture » et « Roofing contractor ». Google classe les entreprises par catégorie : ces recherches trouvent des couvreurs que « toiture » ne montre pas. 2 recherches de plus par ville au maximum.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 mt-3 text-sm text-foreground-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={settings.targeting.wideSearch !== false}
+                    onChange={(e) => {
+                      setSettings({ ...settings, targeting: { ...settings.targeting, wideSearch: e.target.checked } });
+                      setHasUnsaved(true);
+                    }}
+                  />
+                  <span>
+                    Recherche élargie : municipalités voisines et pages suivantes (recommandé)
+                    <span className="block text-xs text-muted">
+                      Autour des villes de moins de 150 000 habitants, cherche aussi dans les municipalités à 25 km (Saint-Nicéphore, Saint-Cyrille…) et lit les pages 2–3 quand la 1re est pleine d&apos;entreprises nouvelles. Trouve beaucoup plus d&apos;entreprises, mais coûte plus de recherches. Décocher pour la recherche la moins chère.
+                    </span>
+                  </span>
+                </label>
               </div>
+
+              <div className="border-t border-border my-2" />
+
+              <DiscoveryBenchmark />
 
               <div className="border-t border-border my-2" />
 

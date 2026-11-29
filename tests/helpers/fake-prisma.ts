@@ -1,9 +1,22 @@
 /**
  * Faux client Prisma en mémoire pour les tests d'intégration (aucune base de données).
  * Couvre seulement ce que le code des réponses et de Slack utilise : where simples (égalité, in, notIn, lt, not,
- * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), contraintes uniques (erreur P2002).
+ * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), deleteMany, contraintes uniques
+ * (vraie erreur Prisma P2002, dont l'index partiel « un travail de découverte actif »), valeurs par défaut du schéma,
+ * pannes simulées (_failures). $executeRaw ne fait rien.
  */
+import { Prisma } from "../../src/generated/prisma/client";
+
 type Row = Record<string, unknown>;
+
+/** Même erreur que le vrai client (instanceof Prisma.PrismaClientKnownRequestError, code P2002). */
+export function uniqueError(fields: string[]) {
+  return new Prisma.PrismaClientKnownRequestError(`Unique constraint failed on the fields: (${fields.join(",")})`, {
+    code: "P2002",
+    clientVersion: "test",
+    meta: { target: fields },
+  });
+}
 
 const UNIQUES: Record<string, string[][]> = {
   slackNotification: [["workspaceId", "dedupeKey"]],
@@ -13,12 +26,44 @@ const UNIQUES: Record<string, string[][]> = {
   inboundMessage: [["workspaceId", "messageId"]],
   emailAccount: [["workspaceId", "email"]],
   enrichmentJobItem: [["jobId", "prospectId"]],
+  prospect: [["workspaceId", "companyName", "city"]],
+  campaignContact: [["campaignId", "prospectId"]],
+  discoveryTask: [["jobId", "ord"]],
+  discoveryQuery: [["workspaceId", "queryKey"]],
+  discoveryJobProspect: [["jobId", "prospectId"]],
 };
+
+/** Valeurs par défaut du schéma (create / createMany) */
+const DEFAULTS: Record<string, () => Row> = {
+  slackNotification: () => ({ status: "PENDING", attempts: 0 }),
+  enrichmentJobItem: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0) }),
+  prospect: () => ({ status: "NEW", archivedAt: null }),
+  discoveryJob: () => ({ kind: "discover", status: "RUNNING", target: 0, foundCount: 0, newCount: 0, knownCount: 0, filteredOut: 0, usageCounted: false, cancelRequested: false, error: null, lockedUntil: null, finishedAt: null }),
+  discoveryTask: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0), lockedUntil: null, raw: null, newCount: 0, config: null }),
+  discoveryRejection: () => ({ rescuedAt: null, prospectId: null }),
+};
+
+const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
+
+/** Motif ILIKE de Postgres → expression régulière */
+function ilike(pattern: string): RegExp {
+  const esc = (ch: string) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let re = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\" && i + 1 < pattern.length) re += esc(pattern[++i]);
+    else if (ch === "%") re += ".*";
+    else if (ch === "_") re += ".";
+    else re += esc(ch);
+  }
+  return new RegExp(`^${re}$`, "is");
+}
 
 const COMPOUND: Record<string, string[]> = {
   workspaceId_userId: ["workspaceId", "userId"],
   workspaceId_email: ["workspaceId", "email"],
   workspaceId_dedupeKey: ["workspaceId", "dedupeKey"],
+  workspaceId_queryKey: ["workspaceId", "queryKey"],
 };
 
 let seq = 0;
@@ -32,10 +77,20 @@ export function createFakePrisma() {
       const c = cond as Record<string, unknown>;
       if ("in" in c && !(c.in as unknown[]).includes(v)) return false;
       if ("notIn" in c && (c.notIn as unknown[]).includes(v)) return false;
-      if ("lt" in c && !((v as Date) < (c.lt as Date))) return false;
-      if ("gte" in c && !((v as Date) >= (c.gte as Date))) return false;
-      if ("lte" in c && !((v as Date) <= (c.lte as Date))) return false;
-      if ("not" in c && (v ?? null) === c.not) return false;
+      // Comme en SQL : NULL n'est ni plus petit ni plus grand que rien
+      if ("lt" in c && (v == null || !((v as Date) < (c.lt as Date)))) return false;
+      if ("gte" in c && (v == null || !((v as Date) >= (c.gte as Date)))) return false;
+      if ("lte" in c && (v == null || !((v as Date) <= (c.lte as Date)))) return false;
+      if ("equals" in c) {
+        // Comme Postgres : « equals » insensible à la casse = ILIKE (% et _ sont des jokers, \ échappe)
+        const ci = c.mode === "insensitive" && typeof c.equals === "string";
+        if (ci ? !(typeof v === "string" && ilike(c.equals as string).test(v)) : (v ?? null) !== (c.equals === Prisma.DbNull ? null : c.equals ?? null)) return false;
+      }
+      // Comme en SQL : « not » écarte aussi les NULL (sauf « not: DbNull », qui garde les valeurs non nulles)
+      if ("not" in c) {
+        if (c.not === Prisma.DbNull || c.not === null) { if (v == null) return false; }
+        else if (v == null || v === c.not) return false;
+      }
       if ("startsWith" in c && !(typeof v === "string" && v.startsWith(c.startsWith as string))) return false;
       return true;
     }
@@ -44,7 +99,9 @@ export function createFakePrisma() {
 
   function match(model: string, row: Row, where: Row = {}): boolean {
     for (const [k, cond] of Object.entries(where)) {
-      if (COMPOUND[k]) {
+      if (k === "OR") {
+        if (!(cond as Row[]).some((sub) => match(model, row, sub))) return false;
+      } else if (COMPOUND[k]) {
         for (const f of COMPOUND[k]) if (!matchValue(row[f], (cond as Row)[f])) return false;
       } else if (k === "prospect" && model !== "prospect") {
         const p = t("prospect").find((x) => x.id === row.prospectId);
@@ -60,9 +117,25 @@ export function createFakePrisma() {
   function checkUnique(model: string, row: Row, ignore?: Row) {
     for (const fields of UNIQUES[model] ?? []) {
       const clash = t(model).find((x) => x !== ignore && fields.every((f) => x[f] === row[f]));
-      if (clash) throw Object.assign(new Error(`Unique constraint failed on ${fields.join(",")}`), { code: "P2002" });
+      if (clash) throw uniqueError(fields);
+    }
+    // Index unique partiel : un seul travail de découverte actif par espace de travail
+    if (model === "discoveryJob" && ACTIVE_JOB.includes(row.status as string)) {
+      const clash = t(model).find((x) => x !== ignore && x.workspaceId === row.workspaceId && ACTIVE_JOB.includes(x.status as string));
+      if (clash) throw uniqueError(["workspaceId"]);
     }
   }
+
+  /** Panne simulée : `_failures["discoveryQuery.findMany"] = new Error(...)` fait échouer cet appel (jusqu'à suppression). */
+  const failures: Record<string, Error | undefined> = {};
+  /** Panne d'un seul appel : `_failOnce["discoveryTask.findMany"] = new Error(...)` */
+  const failOnce: Record<string, Error | undefined> = {};
+  // Sans « async » ajouté : même enchaînement de micro-tâches que sans le garde (les tests de concurrence en dépendent)
+  const guard = <A extends unknown[], R>(key: string, fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
+    const once = failOnce[key];
+    if (once) { delete failOnce[key]; return Promise.reject(once); }
+    return failures[key] ? Promise.reject(failures[key]) : fn(...a);
+  };
 
   function model(name: string) {
     const findMany = async (args: { where?: Row; orderBy?: Row; take?: number; select?: Row; include?: Row } = {}) => {
@@ -80,26 +153,18 @@ export function createFakePrisma() {
     const applyData = (row: Row, data: Row) => {
       for (const [k, v] of Object.entries(data)) {
         if (v && typeof v === "object" && "increment" in (v as Row)) row[k] = ((row[k] as number) ?? 0) + ((v as Row).increment as number);
+        else if (v && typeof v === "object" && "decrement" in (v as Row)) row[k] = ((row[k] as number) ?? 0) - ((v as Row).decrement as number);
         else row[k] = v;
       }
       row.updatedAt = new Date();
     };
-    return {
+    const api = {
       findMany,
       count: async (args: { where?: Row } = {}) => t(name).filter((r) => match(name, r, args.where)).length,
       findFirst: async (args: { where?: Row; orderBy?: Row } = {}) => (await findMany(args))[0] ?? null,
       findUnique: async (args: { where: Row }) => t(name).find((r) => match(name, r, args.where)) ?? null,
       create: async ({ data }: { data: Row }) => {
-        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...data };
-        if (name === "slackNotification") {
-          row.status ??= "PENDING";
-          row.attempts ??= 0;
-        }
-        if (name === "enrichmentJobItem") {
-          row.status ??= "PENDING";
-          row.attempts ??= 0;
-          row.availableAt ??= new Date(0);
-        }
+        const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...data };
         checkUnique(name, row);
         t(name).push(row);
         return row;
@@ -107,12 +172,7 @@ export function createFakePrisma() {
       createMany: async ({ data, skipDuplicates }: { data: Row[]; skipDuplicates?: boolean }) => {
         let count = 0;
         for (const d of data) {
-          const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...d };
-          if (name === "enrichmentJobItem") {
-            row.status ??= "PENDING";
-            row.attempts ??= 0;
-            row.availableAt ??= new Date(0);
-          }
+          const row: Row = { id: `${name}_${++seq}`, createdAt: new Date(Date.now() + seq), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...d };
           try {
             checkUnique(name, row);
           } catch (e) {
@@ -150,17 +210,31 @@ export function createFakePrisma() {
         const i = t(name).findIndex((r) => match(name, r, where));
         return t(name).splice(i, 1)[0];
       },
+      deleteMany: async ({ where }: { where?: Row } = {}) => {
+        const keep = t(name).filter((r) => !match(name, r, where));
+        const count = t(name).length - keep.length;
+        tables[name] = keep;
+        return { count };
+      },
     };
+    for (const k of Object.keys(api) as (keyof typeof api)[]) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (api as any)[k] = guard(`${name}.${k}`, api[k] as (...a: unknown[]) => Promise<unknown>);
+    }
+    return api;
   }
 
   const client = new Proxy({} as Record<string, unknown>, {
     get(_target, prop: string) {
       if (prop === "_tables") return tables;
+      if (prop === "_failures") return failures;
+      if (prop === "_failOnce") return failOnce;
       if (prop === "then") return undefined;
+      if (prop === "$executeRaw") return async () => 0;
       return model(prop);
     },
   });
-  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]> };
+  return client as unknown as Record<string, ReturnType<typeof model>> & { _tables: Record<string, Row[]>; _failures: Record<string, Error | undefined>; _failOnce: Record<string, Error | undefined> };
 }
 
 /** Installe le faux client : le proxy de src/lib/db.ts lit globalThis.prisma au premier accès. */
