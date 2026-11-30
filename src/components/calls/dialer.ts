@@ -19,7 +19,8 @@ export interface Dialer {
   muted: boolean;
   /** Dernière erreur d'appel (micro refusé, numéro invalide…) */
   error: string | null;
-  call: (number: string) => void;
+  /** prospectId : rattache l'appel au prospect (enregistrement de l'appel, si activé) */
+  call: (number: string, prospectId?: string) => void;
   hangup: () => void;
   toggleMute: () => void;
   sendDigits: (d: string) => void;
@@ -88,7 +89,7 @@ export function useDialer(): Dialer {
     return device;
   }, [fetchToken]);
 
-  const call = useCallback((raw: string) => {
+  const call = useCallback((raw: string, prospectId?: string) => {
     const attempt = ++attemptRef.current;
     setNumber(raw);
     setMuted(false);
@@ -111,7 +112,7 @@ export function useDialer(): Dialer {
     void (async () => {
       try {
         const device = await getDevice();
-        const c = await device.connect({ params: { To: to } });
+        const c = await device.connect({ params: prospectId ? { To: to, prospectId } : { To: to } });
         if (attempt !== attemptRef.current) { c.disconnect(); return; } // raccroché ou autre appel entre-temps
         callRef.current = c;
         const end = () => {

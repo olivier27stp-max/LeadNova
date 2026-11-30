@@ -1,7 +1,7 @@
 "use client";
 
 // Fiche d'appel : s'ouvre quand on clique 📞 (ou sur l'entreprise). Infos du prospect, commandes d'appel,
-// résultat (aucune réponse → « Double dial »), Info, Détails, courriels envoyés, appels précédents.
+// résultat (aucune réponse → « Double dial »), Info, Détails, courriels envoyés, appels précédents, enregistrements.
 // Flèches (ou ← / → au clavier) pour passer d'une fiche à l'autre ; Échap pour fermer.
 import { useEffect, useState } from "react";
 import {
@@ -24,12 +24,14 @@ interface Card {
     repliedAt: string | null; replySentiment: string | null; replySnippet: string | null; campaign: { name: string } | null;
   }>;
   calls: Array<{ id: string; createdAt: string; outcome: string; whoAnswered: string | null; notes: string | null }>;
+  recordings?: Array<{ id: string; createdAt: string; durationSec: number | null }>;
 }
 
 const SENTIMENT: Record<string, string> = {
   positive: "🟢 Positive", neutral: "💬 Neutre", negative: "🔴 Négative", out_of_office: "🏖️ Absent", unsubscribe: "🔕 Désabonnement", bounce: "↩️ Rebond",
 };
 const fmtDate = (d: string) => new Date(d).toLocaleDateString("fr-CA", { day: "numeric", month: "short" });
+const fmtDuration = (s: number) => `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
 const fmtDateTime = (d: string) => new Date(d).toLocaleString("fr-CA", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export function CallPanel({
@@ -46,6 +48,7 @@ export function CallPanel({
   const [card, setCard] = useState<Card | null>(null);
   const [details, setDetails] = useState(row.callDetails ?? "");
   const [showPad, setShowPad] = useState(false);
+  const [refresh, setRefresh] = useState(0);
 
   // Fiche complète (courriels, appels précédents)
   useEffect(() => {
@@ -55,7 +58,7 @@ export function CallPanel({
       .then((c) => { if (alive) setCard(c); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [row.id, reloadKey]);
+  }, [row.id, reloadKey, refresh]);
 
   // Clavier : ← / → changent de fiche, Échap ferme (sauf pendant la saisie)
   useEffect(() => {
@@ -75,6 +78,14 @@ export function CallPanel({
     : row.lastCallOutcome && CONNECTED_OUTCOMES.has(row.lastCallOutcome) ? "answered" : null;
   const onThisNumber = dialer.number === row.phone && dialer.state !== "idle";
   const live = onThisNumber && (dialer.state === "dialing" || dialer.state === "in-call");
+
+  // Appel terminé sur ce numéro : l'enregistrement arrive de Twilio quelques secondes plus tard → fiche relue
+  const justEnded = onThisNumber && dialer.state === "ended";
+  useEffect(() => {
+    if (!justEnded) return;
+    const timers = [5_000, 15_000, 45_000].map((ms) => setTimeout(() => setRefresh((n) => n + 1), ms));
+    return () => timers.forEach(clearTimeout);
+  }, [justEnded]);
   const controlsTitle = dialer.controls ? undefined : "Disponible quand le dialer Twilio sera branché";
 
   return (
@@ -117,7 +128,7 @@ export function CallPanel({
             <span className="font-mono text-base text-foreground">{row.phone || "Pas de numéro"}</span>
             {row.phone && (
               <button
-                onClick={() => dialer.call(row.phone!)}
+                onClick={() => dialer.call(row.phone!, row.id)}
                 className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-success px-3 py-1.5 text-sm font-medium text-white hover:opacity-90"
               >
                 <Phone className="size-4" />{onThisNumber ? "Rappeler" : "Appeler"}
@@ -171,7 +182,7 @@ export function CallPanel({
             </button>
             {answer === "none" && row.phone && (
               <button
-                onClick={() => dialer.call(row.phone!)}
+                onClick={() => dialer.call(row.phone!, row.id)}
                 className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary-subtle px-3 py-1.5 text-xs font-medium text-primary hover:opacity-90"
                 title="Rappeler tout de suite le même numéro"
               >
@@ -258,6 +269,24 @@ export function CallPanel({
                   <span className="shrink-0 text-foreground-muted">{fmtDateTime(c.createdAt)}</span>
                   <span className="text-foreground">{CALL_OUTCOMES[c.outcome as keyof typeof CALL_OUTCOMES] ?? c.outcome}</span>
                   {c.notes && <span className="truncate text-foreground-muted">— {c.notes}</span>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Enregistrements (audio servi par LeadNova, membres connectés de l'espace seulement) */}
+        {card?.prospect.id === row.id && card.recordings && card.recordings.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-foreground-muted">Enregistrements</p>
+            <ul className="space-y-2 text-xs">
+              {card.recordings.map((r) => (
+                <li key={r.id}>
+                  <div className="mb-0.5 flex gap-2 text-foreground-muted">
+                    <span>{fmtDateTime(r.createdAt)}</span>
+                    {r.durationSec != null && <span>· {fmtDuration(r.durationSec)}</span>}
+                  </div>
+                  <audio controls preload="none" src={`/api/calls/recordings/${encodeURIComponent(r.id)}`} className="h-8 w-full" />
                 </li>
               ))}
             </ul>

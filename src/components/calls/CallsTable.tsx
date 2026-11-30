@@ -10,6 +10,7 @@ import { CALL_INFO, CONNECTED_OUTCOMES, NO_ANSWER_OUTCOMES, type CallInfo } from
 import { ToastContainer } from "@/components/ui/toast";
 import { CallPanel } from "./CallPanel";
 import { useDialer, type Dialer } from "./dialer";
+import { RecordingSettings } from "./RecordingSettings";
 
 const LAST_CAMPAIGN_KEY = "leadnova.calls.lastCampaign";
 
@@ -306,7 +307,7 @@ export function CallsTable() {
   const onDial = useCallback((id: string) => {
     const r = rowsRef.current.find((x) => x.id === id);
     setOpenId(id);
-    if (r?.phone) dialer.call(r.phone);
+    if (r?.phone) dialer.call(r.phone, r.id);
   }, [dialer]);
   const openIndex = openId ? visible.findIndex((r) => r.id === openId) : -1;
   const openRow = openId ? rows.find((r) => r.id === openId) ?? null : null;
@@ -394,6 +395,7 @@ export function CallsTable() {
           <input type="checkbox" checked={onlyFavorites} onChange={(e) => setOnlyFavorites(e.target.checked)} className="accent-primary" />
           <Star className="size-3.5 fill-warning text-warning" />Favoris seulement
         </label>
+        {dialer.mode === "twilio" && <RecordingSettings onError={(m) => showToast(m, "error")} />}
         <span className="ml-auto text-xs text-foreground-muted">
           {campaign !== null && `${campaignLabel} · `}{visible.length} prospect{visible.length > 1 ? "s" : ""}
         </span>

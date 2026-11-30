@@ -31,6 +31,7 @@ const UNIQUES: Record<string, string[][]> = {
   discoveryTask: [["jobId", "ord"]],
   discoveryQuery: [["workspaceId", "queryKey"]],
   discoveryJobProspect: [["jobId", "prospectId"]],
+  callRecording: [["callSid"]],
 };
 
 /** Valeurs par défaut du schéma (create / createMany) */
@@ -41,6 +42,7 @@ const DEFAULTS: Record<string, () => Row> = {
   discoveryJob: () => ({ kind: "discover", status: "RUNNING", target: 0, foundCount: 0, newCount: 0, knownCount: 0, filteredOut: 0, usageCounted: false, cancelRequested: false, error: null, lockedUntil: null, finishedAt: null }),
   discoveryTask: () => ({ status: "PENDING", attempts: 0, availableAt: new Date(0), lockedUntil: null, raw: null, newCount: 0, config: null }),
   discoveryRejection: () => ({ rescuedAt: null, prospectId: null }),
+  callRecording: () => ({ status: "PENDING", recordingSid: null, durationSec: null }),
 };
 
 const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
@@ -259,7 +261,7 @@ export function createFakePrisma() {
           applyData(row, update);
           return row;
         }
-        const created: Row = { id: `${name}_${++seq}`, createdAt: new Date(), updatedAt: new Date(), ...create };
+        const created: Row = { id: `${name}_${++seq}`, createdAt: new Date(), updatedAt: new Date(), ...DEFAULTS[name]?.(), ...create };
         checkUnique(name, created);
         t(name).push(created);
         return created;
