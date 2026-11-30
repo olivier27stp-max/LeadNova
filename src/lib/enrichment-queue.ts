@@ -17,7 +17,8 @@ import { untilCancelled, CancelledError } from "@/lib/cancellable";
 
 export type EnrichKind = "enrich" | "deep";
 export type ItemOutcome = "ENRICHED" | "NO_DATA" | "FAILED";
-export type EnrichProcessor = (kind: EnrichKind, prospectId: string) => Promise<ItemOutcome>;
+/** shouldStop : « Arrêter » demandé (vu ici ou relu en base) ; le travail n'envoie plus de recherche payée. */
+export type EnrichProcessor = (kind: EnrichKind, prospectId: string, shouldStop?: () => boolean) => Promise<ItemOutcome>;
 
 const FINAL = ["ENRICHED", "NO_DATA", "FAILED", "CANCELLED"];
 export const MAX_ATTEMPTS = 3;
@@ -42,13 +43,11 @@ function state(): WorkerState {
   return (G.__enrichQueue ??= { running: false, cancelled: new Set(), processor: null });
 }
 
-async function defaultProcessor(kind: EnrichKind, prospectId: string): Promise<ItemOutcome> {
+async function defaultProcessor(kind: EnrichKind, prospectId: string, shouldStop?: () => boolean): Promise<ItemOutcome> {
   const { enrichOne, deepEnrichOne } = await import("@/lib/enrichment");
-  if (kind === "deep") {
-    await prisma.prospect.update({ where: { id: prospectId }, data: { emailEnrichmentAttempts: { increment: 1 } } });
-    return deepEnrichOne(prospectId);
-  }
-  return enrichOne(prospectId);
+  // Approfondissement : la tentative est comptée dans deepEnrichOne (pas comptée si « Arrêter » la coupe)
+  if (kind === "deep") return deepEnrichOne(prospectId, { shouldStop });
+  return enrichOne(prospectId, { shouldStop });
 }
 
 /** Tests : remplace le travail réel par une fonction simulée (null = travail réel). */
@@ -228,7 +227,7 @@ export function kickWorker(): void {
 }
 
 /** Une passe complète : reprise des prospects abandonnés, puis N boucles en parallèle jusqu'à vider la file. */
-export async function runWorker(opts: { now?: () => Date } = {}): Promise<void> {
+export async function runWorker(opts: { now?: () => Date; /** Tests : délai de relecture de « Arrêter » en base */ watchMs?: number } = {}): Promise<void> {
   const now = opts.now ?? (() => new Date());
   await recoverStaleItems(now());
   const loops: Promise<void>[] = [];
@@ -243,7 +242,7 @@ export async function runWorker(opts: { now?: () => Date } = {}): Promise<void> 
       .then((rows) => { for (const r of rows) state().cancelled.add(r.id); })
       .catch(() => { /* relu au prochain tour */ })
       .finally(() => { reading = false; });
-  }, 5000);
+  }, opts.watchMs ?? 5000);
   // Chaque boucle fait ses requêtes à la base l'une après l'autre ; seules les boucles tournent en parallèle
   // (l'essentiel du temps est passé à attendre les sites web, pas la base).
   try {
@@ -311,14 +310,20 @@ async function processItem(item: ClaimedItem, now: () => Date): Promise<void> {
   await prisma.enrichmentJob.update({ where: { id: item.jobId }, data: { current: prospect.companyName } });
 
   const processor = s.processor ?? defaultProcessor;
+  // « Arrêter » (cliqué ici, ou relu en base toutes les 5 s par runWorker pour un autre serveur) : gardé une fois vu.
+  // Le travail abandonné continue en arrière-plan ; sans ce verrou, il ne verrait plus l'arrêt une fois le
+  // travail terminé (finalizeJob retire l'arrêt de la mémoire) et reprendrait ses recherches payées
+  let stopped = false;
+  const shouldStop = () => (stopped ||= s.cancelled.has(item.jobId));
   try {
-    const outcome = await untilCancelled(processor(job.kind as EnrichKind, item.prospectId), () => s.cancelled.has(item.jobId));
+    const outcome = await untilCancelled(processor(job.kind as EnrichKind, item.prospectId, shouldStop), shouldStop);
     await prisma.enrichmentJobItem.update({
       where: { id: item.id },
       data: { status: outcome, error: null, lockedUntil: null, finishedAt: now() },
     });
   } catch (err) {
     if (err instanceof CancelledError) {
+      stopped = true;
       await prisma.enrichmentJobItem.update({ where: { id: item.id }, data: { status: "CANCELLED", lockedUntil: null, finishedAt: now() } });
     } else {
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
@@ -333,6 +338,10 @@ async function processItem(item: ClaimedItem, now: () => Date): Promise<void> {
           : { status: "FAILED", error: msg, lockedUntil: null, finishedAt: now() },
       });
     }
+  } finally {
+    // Prospect lâché (arrêt, ou délai de 90 s dépassé : ses écritures sont déjà refusées) : le travail laissé en
+    // arrière-plan n'envoie plus aucune recherche payée (avant : après le délai, il les payait pour rien)
+    stopped = true;
   }
   await finalizeJob(item.jobId);
 }

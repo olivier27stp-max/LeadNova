@@ -301,6 +301,8 @@ export function createFakePrisma() {
       if (prop === "_after") return after;
       if (prop === "then") return undefined;
       if (prop === "$executeRaw") return async () => 0;
+      // Requête SQL brute (écriture des paramètres par section) : aucune ligne → l'appelant reprend l'écriture Prisma
+      if (prop === "$queryRaw") return async () => [];
       // Transaction : seul le verrou demandé dedans (pg_advisory_xact_lock) fait attendre les autres ; pas d'annulation
       if (prop === "$transaction") {
         return async (fn: (tx: unknown) => Promise<unknown>) => {

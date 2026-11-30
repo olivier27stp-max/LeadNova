@@ -1,6 +1,7 @@
 import { google } from "googleapis";
 import { recordReplyClassification } from "@/lib/reply-classifier";
 import { prisma } from "./db";
+import { writeSettingsSections } from "./app-settings";
 import { encrypt, decrypt, isEncrypted } from "./crypto";
 
 // ─── Types ───────────────────────────────────────────────
@@ -81,6 +82,8 @@ export async function saveGmailTokens(workspaceId: string, tokens: GmailTokens):
 
   data.email = emailSettings;
 
+  // Seulement la section « email » (les autres paramètres, dont le compteur des découvertes, ne sont pas réécrits)
+  if (await writeSettingsSections(workspaceId, { email: emailSettings })) return;
   await prisma.appSettings.upsert({
     where: { workspaceId },
     update: { data: data as never },
@@ -118,10 +121,8 @@ export async function clearGmailTokens(workspaceId: string): Promise<void> {
 
   data.email = emailSettings;
 
-  await prisma.appSettings.update({
-    where: { workspaceId },
-    data: { data: data as never },
-  });
+  // Seulement la section « email »
+  await writeSettingsSections(workspaceId, { email: emailSettings });
 }
 
 // ─── Authenticated Client ────────────────────────────────

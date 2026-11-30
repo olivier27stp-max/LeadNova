@@ -48,6 +48,12 @@ const DEEP_MAX_PAGES_PER_PROSPECT = 25;
 export interface EnrichOptions {
   /** Approfondissement : plus de pages et chemins de contact supplémentaires */
   deep?: boolean;
+  /**
+   * « Arrêter » demandé (file d'enrichissement) : aucune nouvelle recherche PAYÉE n'est envoyée (Outscraper,
+   * Google Places, Serper, annuaires). Une recherche déjà envoyée finit et son résultat est gardé ; les pages
+   * du site (gratuites) peuvent encore être lues.
+   */
+  shouldStop?: () => boolean;
 }
 
 // ─── Pages to scan (French + English, ordered by priority) ──
@@ -936,7 +942,8 @@ interface MapsResult {
   city?: string;
 }
 
-async function searchGoogleMaps(companyName: string, city?: string): Promise<MapsResult | null> {
+async function searchGoogleMaps(companyName: string, city?: string, shouldStop?: () => boolean): Promise<MapsResult | null> {
+  if (shouldStop?.()) return null; // arrêt demandé : pas de recherche payée
   // ── Outscraper API (preferred) ──
   const outscrapeKey = process.env.OUTSCRAPER_API_KEY;
   if (outscrapeKey) {
@@ -1219,7 +1226,8 @@ async function searchSerperWeb(companyName: string, city?: string): Promise<WebS
   }
 }
 
-async function searchWebForCompany(companyName: string, city?: string): Promise<WebSearchResult> {
+async function searchWebForCompany(companyName: string, city?: string, shouldStop?: () => boolean): Promise<WebSearchResult> {
+  if (shouldStop?.()) return { website: null, phone: null, city: null, email: null, address: null }; // arrêt demandé : pas de recherche payée
   return searchSerperWeb(companyName, city);
 }
 
@@ -1283,11 +1291,11 @@ async function findFallbackProspectData(prospect: {
   address: string | null;
   email: string | null;
   emailGuessed: boolean;
-}) {
+}, shouldStop?: () => boolean) {
   const updateData: Record<string, unknown> = {};
 
   console.log(`[enrich:fallback] ${prospect.companyName} — searching Google Maps + Web...`);
-  const mapsResult = await searchGoogleMaps(prospect.companyName, prospect.city || undefined);
+  const mapsResult = await searchGoogleMaps(prospect.companyName, prospect.city || undefined, shouldStop);
   console.log(`[enrich:fallback] ${prospect.companyName} — Maps result: ${mapsResult ? `website=${mapsResult.website || "NONE"}, phone=${mapsResult.phone || "NONE"}, city=${mapsResult.city || "NONE"}` : "NULL (API failed or no result)"}`);
   if (mapsResult) {
     if (mapsResult.website && isValidWebsiteCandidate(mapsResult.website)) {
@@ -1298,7 +1306,7 @@ async function findFallbackProspectData(prospect: {
     if (mapsResult.address && !prospect.address) updateData.address = mapsResult.address;
   }
 
-  const webResult = await searchWebForCompany(prospect.companyName, prospect.city || undefined);
+  const webResult = await searchWebForCompany(prospect.companyName, prospect.city || undefined, shouldStop);
   console.log(`[enrich:fallback] ${prospect.companyName} — Web result: website=${webResult.website || "NONE"}, phone=${webResult.phone || "NONE"}, email=${webResult.email || "NONE"}`);
   if (!updateData.website && webResult.website && isValidWebsiteCandidate(webResult.website)) {
     updateData.website = normalizeBaseUrl(webResult.website);
@@ -1359,7 +1367,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
 
   // ── Step 0: If no website, search Google Maps + Web ────
   if (!prospect.website) {
-    const updateData = await findFallbackProspectData(prospect);
+    const updateData = await findFallbackProspectData(prospect, opts.shouldStop);
 
     if (Object.keys(updateData).length > 0) {
       const updated = await guardedUpdate(updateData);
@@ -1395,7 +1403,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
       // Clear the invalid website and try Maps + Web search as fallback
       await guardedUpdate({ website: null });
       prospect.website = null;
-      const fallbackData = await findFallbackProspectData(prospect);
+      const fallbackData = await findFallbackProspectData(prospect, opts.shouldStop);
 
       if (Object.keys(fallbackData).length > 0) {
         const updated = await guardedUpdate(fallbackData);
@@ -1432,7 +1440,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
     console.warn(`[enrich] Invalid URL for ${prospect.companyName}: ${prospect.website}`, err);
     await guardedUpdate({ website: null });
     prospect.website = null;
-    const fallbackData = await findFallbackProspectData(prospect);
+    const fallbackData = await findFallbackProspectData(prospect, opts.shouldStop);
     if (Object.keys(fallbackData).length === 0) {
       return { noData: true };
     }
@@ -1612,12 +1620,12 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
 
   // ── Step 3b: If website is completely unreachable, use Maps + Web ──
   if (!homeHtml && visitedUrls.size <= 2) {
-    const mapsResult = await searchGoogleMaps(prospect.companyName, prospect.city || undefined);
+    const mapsResult = await searchGoogleMaps(prospect.companyName, prospect.city || undefined, opts.shouldStop);
     if (mapsResult) {
       if (mapsResult.phone && !foundPhone) foundPhone = mapsResult.phone;
       if (mapsResult.city && !foundCity) foundCity = normalizeCity(mapsResult.city);
     }
-    const webResult = await searchWebForCompany(prospect.companyName, prospect.city || undefined);
+    const webResult = await searchWebForCompany(prospect.companyName, prospect.city || undefined, opts.shouldStop);
     if (webResult.phone && !foundPhone) foundPhone = webResult.phone;
     if (webResult.city && !foundCity) foundCity = normalizeCity(webResult.city);
     if (webResult.email && emailMatchesDomain(webResult.email, companyDomain)) allEmails.push(webResult.email);
@@ -1666,7 +1674,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
   if (!hasEverything()) {
     // Maps (Outscraper, payant) ne donne que ville et téléphone : inutile quand seul le courriel manque.
     const mapsResult = !foundCity || !foundPhone
-      ? await searchGoogleMaps(prospect.companyName, prospect.city || foundCity || undefined)
+      ? await searchGoogleMaps(prospect.companyName, prospect.city || foundCity || undefined, opts.shouldStop)
       : null;
     if (mapsResult) {
       if (!foundCity && mapsResult.city) foundCity = normalizeCity(mapsResult.city);
@@ -1675,7 +1683,7 @@ async function enrichProspectCore(prospectId: string, deadline?: number, opts: E
 
     // Also try web search for any remaining missing data
     if (!foundCity || !foundPhone || allEmails.length === 0) {
-      const webResult = await searchWebForCompany(prospect.companyName, prospect.city || foundCity || undefined);
+      const webResult = await searchWebForCompany(prospect.companyName, prospect.city || foundCity || undefined, opts.shouldStop);
       if (!foundCity && webResult.city) foundCity = normalizeCity(webResult.city);
       if (!foundPhone && webResult.phone) foundPhone = webResult.phone;
       if (allEmails.length === 0 && webResult.email && emailMatchesDomain(webResult.email, companyDomain)) allEmails.push(webResult.email);
@@ -1769,7 +1777,8 @@ export async function enrichProspect(prospectId: string, deadline?: number, opts
   await prisma.prospect.updateMany({ where: { id: prospectId, status: "NEW" }, data: { enrichedAt: new Date() } });
   const result = await enrichProspectCore(prospectId, deadline, opts);
   const after = await prisma.prospect.findUnique({ where: { id: prospectId } });
-  if (after && !after.website && after.contactFormStatus !== "NO_WEBSITE") {
+  // Après « Arrêter », la recherche du site a pu être sautée : « sans site » ne serait pas prouvé
+  if (after && !after.website && after.contactFormStatus !== "NO_WEBSITE" && !opts.shouldStop?.()) {
     assertBeforeDeadline(deadline);
     const updated = await safeUpdateProspect(prospectId, {
       contactFormStatus: "NO_WEBSITE",
@@ -1881,8 +1890,8 @@ export function enrichOutcome(result: Awaited<ReturnType<typeof enrichProspect>>
 }
 
 /** Enrichissement normal d'un prospect (90 s max). */
-export async function enrichOne(prospectId: string): Promise<EnrichOutcome> {
-  return enrichOutcome(await enrichWithTimeout(prospectId));
+export async function enrichOne(prospectId: string, opts: { shouldStop?: () => boolean } = {}): Promise<EnrichOutcome> {
+  return enrichOutcome(await enrichWithTimeout(prospectId, { shouldStop: opts.shouldStop }));
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1890,7 +1899,7 @@ export async function enrichOne(prospectId: string): Promise<EnrichOutcome> {
 // ═══════════════════════════════════════════════════════════
 
 // Search email in Quebec business directories (PagesJaunes, Canada411, Yelp, etc.)
-async function deepSearchEmailInDirectories(companyName: string, city: string | null, domain: string | null): Promise<string[]> {
+async function deepSearchEmailInDirectories(companyName: string, city: string | null, domain: string | null, shouldStop?: () => boolean): Promise<string[]> {
   const apiKey = process.env.SERPER_API_KEY;
   if (!apiKey) return [];
 
@@ -1906,6 +1915,7 @@ async function deepSearchEmailInDirectories(companyName: string, city: string | 
   ].filter(Boolean) as string[];
 
   for (const query of queries) {
+    if (shouldStop?.()) break; // arrêt demandé : plus de recherche payée (les courriels déjà trouvés sont gardés)
     try {
       const res = await fetch("https://google.serper.dev/search", {
         method: "POST",
@@ -1948,17 +1958,28 @@ async function deepSearchEmailInDirectories(companyName: string, city: string | 
  * Approfondissement d'un prospect : efface l'ancien courriel, cherche dans les annuaires du Québec,
  * enrichit en mode approfondi (plus de pages, plus de chemins), puis vérifie le courriel trouvé.
  */
-export async function deepEnrichOne(prospectId: string): Promise<EnrichOutcome> {
+export async function deepEnrichOne(prospectId: string, opts: { shouldStop?: () => boolean } = {}): Promise<EnrichOutcome> {
+  const shouldStop = opts.shouldStop;
   const prospect = await prisma.prospect.findUnique({
     where: { id: prospectId },
-    select: { id: true, companyName: true, city: true, website: true },
+    select: { id: true, companyName: true, city: true, website: true, email: true, emailGuessed: true, emailStatus: true, emailVerifiedAt: true, emailVerificationResult: true },
   });
   if (!prospect) return "FAILED";
+  // « Arrêter » déjà demandé : on ne touche à rien (l'ancien courriel n'est pas effacé)
+  if (shouldStop?.()) return "FAILED";
+  // Copie de l'ancien courriel, remis si l'arrêt empêche d'en trouver un vrai
+  const before = {
+    email: prospect.email,
+    emailGuessed: prospect.emailGuessed,
+    emailStatus: prospect.emailStatus,
+    emailVerifiedAt: prospect.emailVerifiedAt,
+    emailVerificationResult: prospect.emailVerificationResult,
+  };
 
-  // 1. Effacer l'ancien courriel pour que l'enrichissement en trouve un nouveau
+  // 1. Effacer l'ancien courriel pour que l'enrichissement en trouve un nouveau (tentative d'approfondissement comptée ici)
   await prisma.prospect.update({
     where: { id: prospect.id },
-    data: { email: null, emailStatus: null, emailVerifiedAt: null, emailVerificationResult: { set: null } },
+    data: { email: null, emailStatus: null, emailVerifiedAt: null, emailVerificationResult: { set: null }, emailEnrichmentAttempts: { increment: 1 } },
   });
   await yieldForDb();
 
@@ -1966,7 +1987,7 @@ export async function deepEnrichOne(prospectId: string): Promise<EnrichOutcome> 
   const domain = prospect.website ? (() => {
     try { return new URL(normalizeBaseUrl(prospect.website!)).hostname.replace(/^www\./, ""); } catch { return null; }
   })() : null;
-  const directoryEmails = await deepSearchEmailInDirectories(prospect.companyName, prospect.city, domain);
+  const directoryEmails = await deepSearchEmailInDirectories(prospect.companyName, prospect.city, domain, shouldStop);
   if (directoryEmails.length > 0) {
     console.log(`[deepEnrich] ${prospect.companyName} — directory found: ${directoryEmails.join(", ")}`);
     // Un courriel d'annuaire hors du domaine du site est marqué deviné : il peut être celui
@@ -1980,7 +2001,30 @@ export async function deepEnrichOne(prospectId: string): Promise<EnrichOutcome> 
   }
 
   // 3. Enrichissement en mode approfondi
-  const result = await enrichWithTimeout(prospect.id, { deep: true });
+  const result = await enrichWithTimeout(prospect.id, { deep: true, shouldStop });
+
+  // « Arrêter » pendant l'approfondissement : recherche incomplète. L'ancien courriel réel est remis s'il n'a été
+  // remplacé que par une devinette ou par rien (jamais perdu à cause de l'arrêt)
+  if (shouldStop?.() && before.email && !before.emailGuessed) {
+    const now = await prisma.prospect.findUnique({ where: { id: prospect.id }, select: { email: true, emailGuessed: true } });
+    if (now && (!now.email || now.emailGuessed)) {
+      const restored = await prisma.prospect.update({
+        where: { id: prospect.id },
+        data: {
+          email: before.email,
+          emailGuessed: false,
+          emailStatus: before.emailStatus,
+          emailVerifiedAt: before.emailVerifiedAt,
+          ...(before.emailVerificationResult != null ? { emailVerificationResult: before.emailVerificationResult as object } : {}),
+          // Recherche coupée : pas une vraie tentative (sinon un courriel invalide remis serait « définitivement invalide »)
+          emailEnrichmentAttempts: { decrement: 1 },
+        },
+      });
+      // Score recalculé avec le courriel réel remis (il avait été calculé avec la devinette)
+      await safeUpdateProspect(prospect.id, { leadScore: calculateLeadScore(restored) });
+      return "FAILED";
+    }
+  }
 
   // 4. Vérifier le nouveau courriel
   if (result.email) {

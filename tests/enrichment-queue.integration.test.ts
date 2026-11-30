@@ -32,6 +32,9 @@ const items = () => db._tables.enrichmentJobItem ?? [];
 const byStatus = (s: string) => items().filter((i) => i.status === s).length;
 const job = () => (db._tables.enrichmentJob ?? [])[0];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(cond: () => boolean, what: string, ms = 2000) {
+  for (const end = Date.now() + ms; !cond(); await sleep(5)) if (Date.now() > end) throw new Error(`attente dépassée : ${what}`);
+}
 
 test("toute la sélection est enrichie (109 prospects), jamais un seul", async () => {
   reset(109);
@@ -123,6 +126,61 @@ test("Arrêter : le reste n'est pas traité, le travail est noté « arrêté »
   assert.ok(byStatus("CANCELLED") >= 6);
   assert.equal(job().status, "CANCELLED");
   assert.equal((await getEnrichmentProgress("ws")).status, "cancelled");
+});
+
+test("Arrêter : le prospect en cours reçoit l'arrêt et le garde après la fin du travail (plus de recherche payée en arrière-plan)", async () => {
+  reset(1);
+  let shouldStop: (() => boolean) | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  setEnrichmentProcessor(async (_k, _id, stop) => { shouldStop = stop; await gate; return "ENRICHED"; });
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  const worker = runWorker();
+  try {
+    await waitFor(() => shouldStop !== undefined, "le travail reçoit la fonction d'arrêt");
+    assert.equal(shouldStop!(), false, "pas encore arrêté");
+    await cancelEnrichment("ws");
+    await worker; // le prospect est abandonné (CANCELLED), le travail est terminé
+    assert.equal(job().status, "CANCELLED");
+    assert.equal(shouldStop!(), true, "le travail abandonné voit toujours l'arrêt (verrou en mémoire)");
+  } finally {
+    release();
+    await cancelEnrichment("ws").catch(() => false);
+    await worker;
+  }
+});
+
+test("délai dépassé : le travail laissé en arrière-plan n'envoie plus de recherche payée", async () => {
+  reset(1);
+  let shouldStop: (() => boolean) | undefined;
+  setEnrichmentProcessor(async (_k, _id, stop) => { shouldStop = stop; throw new Error("Enrichment timeout (90s)"); });
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1"], start: false });
+  await runWorker();
+  assert.equal(items()[0].status, "PENDING", "nouvel essai plus tard");
+  assert.equal(shouldStop!(), true, "l'ancien travail ne paie plus rien");
+});
+
+test("Arrêter sur un autre serveur : relu en base, le prospect en cours ici reçoit l'arrêt", async () => {
+  reset(2);
+  let shouldStop: (() => boolean) | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  setEnrichmentProcessor(async (_k, _id, stop) => { shouldStop = stop; await gate; return "ENRICHED"; });
+  await enqueueEnrichment({ workspaceId: "ws", prospectIds: ["p1", "p2"], start: false });
+  const worker = runWorker({ watchMs: 30 });
+  try {
+    await waitFor(() => shouldStop !== undefined, "le travail reçoit la fonction d'arrêt");
+    // L'autre serveur a seulement écrit en base (rien dans la mémoire de celui-ci)
+    job().status = "CANCELLING";
+    for (const it of items()) if (it.status === "PENDING") it.status = "CANCELLED";
+    await worker;
+    assert.equal(shouldStop!(), true);
+    assert.equal(byStatus("RUNNING") + byStatus("PENDING"), 0);
+    assert.equal(job().status, "CANCELLED");
+  } finally {
+    release();
+    await worker;
+  }
 });
 
 test("nouvelle sélection pendant un enrichissement : ajoutée (pas d'erreur), sans doublon", async () => {

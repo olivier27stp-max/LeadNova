@@ -60,7 +60,9 @@ export async function POST(request: NextRequest) {
     const r = await enqueueEnrichment({ workspaceId: wsId, prospectIds: ids, kind: "enrich" });
     if (!r.jobId) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
     return NextResponse.json({
-      message: r.appended ? `${r.added} prospect(s) ajouté(s) à l'enrichissement en cours` : "Enrichissement démarré",
+      message: !r.appended ? "Enrichissement démarré"
+        : r.added ? `${r.added} prospect(s) ajouté(s) à l'enrichissement en cours`
+        : "Ces prospects sont déjà dans l'enrichissement en cours",
       status: "started",
       added: r.added,
       total: r.total,
