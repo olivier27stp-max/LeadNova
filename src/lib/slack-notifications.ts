@@ -5,6 +5,7 @@
 
 import { prisma } from "@/lib/db";
 import { logActivity } from "@/lib/activity";
+import { writeSettingsSections } from "@/lib/app-settings";
 import { decrypt, encrypt, hasEncryptionKey, isEncrypted } from "@/lib/crypto";
 import { replyExcerpt, type ReplyCategory, type ReplyClassification, isReplyCategory } from "@/lib/reply-text";
 import {
@@ -111,6 +112,8 @@ async function writeSlack(workspaceId: string, patch: Partial<StoredSlack>): Pro
   const stored = await loadStored(workspaceId);
   const slack: StoredSlack = { ...(stored?.slack ?? {}), ...patch };
   const data = { ...(stored?.data ?? {}), slack };
+  // Seulement la section « slack » (les autres paramètres ne sont pas réécrits) ; pas encore de ligne : créée
+  if (stored && (await writeSettingsSections(workspaceId, { slack }))) return slack;
   await prisma.appSettings.upsert({
     where: { workspaceId },
     update: { data: data as never },

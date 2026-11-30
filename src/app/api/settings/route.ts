@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
+import { writeSettingsSections } from "@/lib/app-settings";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { encrypt, decrypt, isEncrypted } from "@/lib/crypto";
 
@@ -192,11 +193,17 @@ export async function PATCH(request: NextRequest) {
     }
     const merged = deepMerge(currentData, body);
 
-    const record = await prisma.appSettings.upsert({
-      where: { workspaceId: ctx.workspaceId },
-      update: { data: merged as never },
-      create: { workspaceId: ctx.workspaceId, data: merged as never },
-    });
+    // Seulement les sections envoyées (une écriture faite entre-temps dans une autre section n'est plus effacée ;
+    // le compteur mensuel des découvertes garde sa valeur en base). Pas encore de ligne : créée comme avant.
+    const sections = Object.fromEntries(Object.keys(body).map((k) => [k, merged[k]]));
+    const saved = existing ? await writeSettingsSections(ctx.workspaceId, sections) : null;
+    const record = saved
+      ? { data: saved }
+      : await prisma.appSettings.upsert({
+          where: { workspaceId: ctx.workspaceId },
+          update: { data: merged as never },
+          create: { workspaceId: ctx.workspaceId, data: merged as never },
+        });
 
     // Log the change
     await prisma.activityLog.create({
