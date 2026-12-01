@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { applyCallInfo, callCard, isCallInfo, saveCallDetails, setCallFavorite } from "@/lib/call-info";
+import { applyCallInfo, callCard, isCallInfo, saveCallDetails, setCallFavorite, setFollowUp } from "@/lib/call-info";
 
 // GET /api/calls/prospect?id= — fiche d'appel (infos, courriels envoyés et réponses, appels précédents)
 export async function GET(request: NextRequest) {
@@ -15,7 +15,8 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// PATCH /api/calls/prospect — { prospectId, callInfo?: FOLLOW_UP|DEMO_BOOKED|NOT_INTERESTED|CLOSED|null, callDetails?: string, callFavorite?: boolean }
+// PATCH /api/calls/prospect — { prospectId, callInfo?: FOLLOW_UP|DEMO_BOOKED|NOT_INTERESTED|CLOSED|null, callDetails?: string,
+//   callFavorite?: boolean, followUpDays?: 0..365 | null (relance du « Follow up » ; null = retirée) }
 export async function PATCH(request: NextRequest) {
   try {
     const ctx = await requireWorkspaceContext();
@@ -32,6 +33,15 @@ export async function PATCH(request: NextRequest) {
     }
     if (typeof body.callDetails === "string") {
       const r = await saveCallDetails({ workspaceId: ctx.workspaceId, prospectId: body.prospectId, details: body.callDetails });
+      if (!r) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
+      Object.assign(out, r);
+    }
+    if (body.followUpDays !== undefined) {
+      const days = body.followUpDays === null ? null : Number(body.followUpDays);
+      if (days !== null && !(Number.isInteger(days) && days >= 0 && days <= 365)) {
+        return NextResponse.json({ error: "Délai de relance invalide (0 à 365 jours)" }, { status: 400 });
+      }
+      const r = await setFollowUp({ workspaceId: ctx.workspaceId, prospectId: body.prospectId, days, userId: ctx.userId });
       if (!r) return NextResponse.json({ error: "Prospect introuvable" }, { status: 404 });
       Object.assign(out, r);
     }

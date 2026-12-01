@@ -7,6 +7,7 @@ import {
 } from "@/lib/call-options";
 import { advanceSalesStage, isSalesStage, setSalesStage } from "@/lib/sales-pipeline";
 import { enqueueManualPositiveNotification } from "@/lib/slack-notifications";
+import { callbackAfterCall } from "@/lib/call-info";
 
 function pick<T extends Record<string, string>>(options: T, value: unknown): keyof T | null {
   return typeof value === "string" && value in options ? (value as keyof T) : null;
@@ -14,7 +15,7 @@ function pick<T extends Record<string, string>>(options: T, value: unknown): key
 
 async function ownProspect(prospectId: unknown, workspaceId: string) {
   if (typeof prospectId !== "string") return null;
-  return prisma.prospect.findFirst({ where: { id: prospectId, workspaceId }, select: { id: true, companyName: true, salesStage: true } });
+  return prisma.prospect.findFirst({ where: { id: prospectId, workspaceId }, select: { id: true, companyName: true, salesStage: true, callInfo: true } });
 }
 
 // GET /api/prospects/calls?prospectId= — historique des appels
@@ -74,7 +75,8 @@ export async function POST(request: NextRequest) {
         lastCallOutcome: outcome,
         lastCallWho: whoAnswered,
         lastObjection: objection,
-        callbackAt: call.callbackAt,
+        // Boutons rapides de la page Appels : rappel inchangé ; journal : remplacé ou retiré (sauf relance d'un Follow up)
+        ...callbackAfterCall({ sent: "callbackAt" in body, callbackAt: call.callbackAt, callInfo: prospect.callInfo }),
         ...(currentTool ? { currentTool } : {}),
         ...(employeeCount ? { employeeCount } : {}),
         ...(CONNECTED_OUTCOMES.has(outcome) ? { lastEngagedAt: now } : {}),
