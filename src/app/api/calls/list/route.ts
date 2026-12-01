@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
+import { recordingSummaries } from "@/lib/call-recording";
 
 // GET /api/calls/list?campaignId=<id>|none|(vide = toutes) — lignes du tableau de la page Appels
 export async function GET(request: NextRequest) {
@@ -29,8 +30,15 @@ export async function GET(request: NextRequest) {
       _count: { _all: true },
     });
     const byId = new Map(counts.map((c) => [c.prospectId, c._count._all]));
+    // Enregistrements prêts par prospect (une seule requête)
+    const recs = await recordingSummaries(ctx.workspaceId, rows.map((r) => r.id));
 
-    return NextResponse.json({ rows: rows.map((r) => ({ ...r, callCount: byId.get(r.id) ?? 0 })) });
+    return NextResponse.json({
+      rows: rows.map((r) => {
+        const rec = recs.get(r.id);
+        return { ...r, callCount: byId.get(r.id) ?? 0, recordingCount: rec?.count ?? 0, lastRecordingId: rec?.lastId ?? null, lastRecordingSec: rec?.lastSec ?? null };
+      }),
+    });
   } catch (error) {
     return handleWorkspaceError(error);
   }

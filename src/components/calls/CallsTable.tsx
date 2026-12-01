@@ -11,6 +11,7 @@ import { ToastContainer } from "@/components/ui/toast";
 import { CallPanel } from "./CallPanel";
 import { useDialer, type Dialer } from "./dialer";
 import { RecordingSettings } from "./RecordingSettings";
+import { RecordingPlay, stopRecordingAudio } from "./RecordingPlay";
 
 const LAST_CAMPAIGN_KEY = "leadnova.calls.lastCampaign";
 
@@ -33,6 +34,10 @@ export interface CallRow {
   callDetails: string | null;
   callFavorite: boolean;
   callCount: number;
+  /** Enregistrements prêts : nombre, le plus récent (id, durée en s) */
+  recordingCount: number;
+  lastRecordingId: string | null;
+  lastRecordingSec: number | null;
 }
 
 const EMAIL_STATUS: Record<string, { label: string; cls: string }> = {
@@ -160,6 +165,11 @@ const Row = memo(function Row({
         )}
       </td>
       <td className="px-2 py-2">
+        {r.lastRecordingId
+          ? <RecordingPlay id={r.lastRecordingId} sec={r.lastRecordingSec} count={r.recordingCount} onMore={() => onOpen(r.id)} />
+          : <span className="text-[11px] text-foreground-muted">—</span>}
+      </td>
+      <td className="px-2 py-2">
         <select
           value={r.callInfo ?? ""}
           onChange={(e) => onInfo(r.id, (e.target.value || null) as CallInfo | null)}
@@ -188,6 +198,7 @@ export function CallsTable() {
   const [lastChoice] = useState<string | null>(() => (typeof window === "undefined" ? null : readLastCampaign()));
   const [campaign, setCampaign] = useState<string | null>(null); // null = pas encore choisie
   const [rows, setRows] = useState<CallRow[]>([]);
+  useEffect(() => stopRecordingAudio, []); // sortie de la page : la lecture s'arrête
   const [loading, setLoading] = useState(false);
   const [q, setQ] = useState("");
   const [onlyPhone, setOnlyPhone] = useState(true);
@@ -309,6 +320,16 @@ export function CallsTable() {
     setOpenId(id);
     if (r?.phone) dialer.call(r.phone, r.id);
   }, [dialer]);
+  // Fiche relue (après un appel, l'enregistrement arrive de Twilio) : la colonne « Enregistrement » suit
+  const onRecordings = useCallback((id: string, recs: Array<{ id: string; durationSec: number | null }>) => {
+    setRows((list) => list.map((r) => {
+      if (r.id !== id) return r;
+      const lastId = recs[0]?.id ?? null;
+      const count = recs.length >= 20 ? Math.max(r.recordingCount, recs.length) : recs.length; // fiche limitée à 20
+      if (r.lastRecordingId === lastId && r.recordingCount === count) return r;
+      return { ...r, recordingCount: count, lastRecordingId: lastId, lastRecordingSec: recs[0]?.durationSec ?? null };
+    }));
+  }, []);
   const openIndex = openId ? visible.findIndex((r) => r.id === openId) : -1;
   const openRow = openId ? rows.find((r) => r.id === openId) ?? null : null;
   const goTo = useCallback((delta: number) => {
@@ -414,15 +435,16 @@ export function CallsTable() {
               <th className="px-2 py-2 text-right">Avis</th>
               <th className="px-2 py-2">Statut courriel</th>
               <th className="px-2 py-2">Appels</th>
+              <th className="px-2 py-2">Enregistrement</th>
               <th className="px-2 py-2">Info</th>
               <th className="px-2 py-2 min-w-[200px]">Détails</th>
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={11} className="px-3 py-10 text-center text-sm text-foreground-muted">Chargement…</td></tr>
+              <tr><td colSpan={12} className="px-3 py-10 text-center text-sm text-foreground-muted">Chargement…</td></tr>
             ) : visible.length === 0 ? (
-              <tr><td colSpan={11} className="px-3 py-10 text-center text-sm text-foreground-muted">
+              <tr><td colSpan={12} className="px-3 py-10 text-center text-sm text-foreground-muted">
                 {campaign === null ? "Choisis une campagne." : onlyPhone && rows.length > 0 ? "Aucun prospect avec un numéro (décoche « Avec numéro seulement »)." : "Aucun prospect."}
               </td></tr>
             ) : (
@@ -448,6 +470,7 @@ export function CallsTable() {
           onInfo={onInfo}
           onDetails={onDetails}
           onFavorite={onFavorite}
+          onRecordings={onRecordings}
           reloadKey={reloadKey}
         />
       )}
