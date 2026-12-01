@@ -35,7 +35,7 @@ const fmtDuration = (s: number) => `${Math.floor(s / 60)} min ${String(s % 60).p
 const fmtDateTime = (d: string) => new Date(d).toLocaleString("fr-CA", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export function CallPanel({
-  row, position, total, dialer, onPrev, onNext, onClose, onCall, onInfo, onDetails, onFavorite, reloadKey,
+  row, position, total, dialer, onPrev, onNext, onClose, onCall, onInfo, onDetails, onFavorite, onRecordings, reloadKey,
 }: {
   row: CallRow; position: number; total: number; dialer: Dialer;
   onPrev: () => void; onNext: () => void; onClose: () => void;
@@ -43,6 +43,8 @@ export function CallPanel({
   onInfo: (id: string, info: CallInfo | null) => void;
   onDetails: (id: string, text: string) => void;
   onFavorite: (id: string) => void;
+  /** Enregistrements de la fiche relus : la colonne « Enregistrement » du tableau suit */
+  onRecordings?: (id: string, recordings: Array<{ id: string; durationSec: number | null }>) => void;
   reloadKey: number;
 }) {
   const [card, setCard] = useState<Card | null>(null);
@@ -55,10 +57,14 @@ export function CallPanel({
     let alive = true;
     fetch(`/api/calls/prospect?id=${encodeURIComponent(row.id)}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((c) => { if (alive) setCard(c); })
+      .then((c) => {
+        if (!alive) return;
+        setCard(c);
+        if (c?.recordings) onRecordings?.(row.id, c.recordings);
+      })
       .catch(() => {});
     return () => { alive = false; };
-  }, [row.id, reloadKey, refresh]);
+  }, [row.id, reloadKey, refresh, onRecordings]);
 
   // Clavier : ← / → changent de fiche, Échap ferme (sauf pendant la saisie)
   useEffect(() => {

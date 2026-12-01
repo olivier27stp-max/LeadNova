@@ -13,7 +13,7 @@ import { POST as voice } from "../src/app/api/twilio/voice/route";
 import { POST as notice } from "../src/app/api/twilio/notice/route";
 import { POST as recordingCallback } from "../src/app/api/twilio/recording/route";
 import { callCard } from "../src/lib/call-info";
-import { getCallSettings, updateCallSettings, fetchRecordingAudio, recordingMediaUrl } from "../src/lib/call-recording";
+import { getCallSettings, updateCallSettings, fetchRecordingAudio, recordingMediaUrl, recordingSummaries } from "../src/lib/call-recording";
 
 process.env.TWILIO_AUTH_TOKEN = "jeton-de-test";
 process.env.TWILIO_PHONE_NUMBER = "+14385550000";
@@ -204,6 +204,21 @@ test("fiche d'appel : seulement les enregistrements prêts du prospect, dans l'e
   const card = await callCard("ws", "p1");
   assert.deepEqual(card!.recordings.map((r) => r.id), ["r1"]);
   assert.equal(await callCard("autre", "p1"), null);
+});
+
+test("colonne « Enregistrement » : nombre et plus récent par prospect, prêts seulement, dans l'espace de travail", async () => {
+  reset();
+  db._tables.prospect.push({ id: "p2", workspaceId: "ws", companyName: "Sans appel", status: "NEW" });
+  db._tables.callRecording = [
+    { id: "r1", workspaceId: "ws", prospectId: "p1", callSid: CALL, recordingSid: REC, status: "COMPLETED", durationSec: 42, createdAt: new Date("2026-11-30T10:00:00Z") },
+    { id: "r2", workspaceId: "ws", prospectId: "p1", callSid: CALL2, recordingSid: `RE${"5".repeat(32)}`, status: "COMPLETED", durationSec: 95, createdAt: new Date("2026-12-01T10:00:00Z") },
+    { id: "r3", workspaceId: "ws", prospectId: "p1", callSid: `CA${"6".repeat(32)}`, recordingSid: null, status: "PENDING", durationSec: null, createdAt: new Date("2026-12-01T11:00:00Z") },
+    { id: "r4", workspaceId: "autre", prospectId: "p1", callSid: `CA${"7".repeat(32)}`, recordingSid: `RE${"7".repeat(32)}`, status: "COMPLETED", durationSec: 5, createdAt: new Date("2026-12-01T12:00:00Z") },
+  ];
+  const m = await recordingSummaries("ws", ["p1", "p2"]);
+  assert.deepEqual(m.get("p1"), { count: 2, lastId: "r2", lastSec: 95 });
+  assert.equal(m.has("p2"), false);
+  assert.equal((await recordingSummaries("ws", [])).size, 0);
 });
 
 test("réglages : défaut = enregistrement + annonce ; modification d'une section sans toucher les autres", async () => {

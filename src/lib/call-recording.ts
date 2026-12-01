@@ -69,6 +69,26 @@ export async function prepareRecording(o: { callSid?: string; userId: string; pr
   }
 }
 
+export interface RecordingSummary { count: number; lastId: string; lastSec: number | null }
+
+/** Colonne « Enregistrement » de la page Appels : nombre d'enregistrements prêts et le plus récent, par prospect. */
+export async function recordingSummaries(workspaceId: string, prospectIds: string[]): Promise<Map<string, RecordingSummary>> {
+  const out = new Map<string, RecordingSummary>();
+  if (!prospectIds.length) return out;
+  const recs = await prisma.callRecording.findMany({
+    where: { workspaceId, status: "COMPLETED", prospectId: { in: prospectIds } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, prospectId: true, durationSec: true },
+  });
+  for (const r of recs) {
+    if (!r.prospectId) continue;
+    const cur = out.get(r.prospectId);
+    if (cur) cur.count++;
+    else out.set(r.prospectId, { count: 1, lastId: r.id, lastSec: r.durationSec });
+  }
+  return out;
+}
+
 const RECORDING_SID = /^RE[0-9a-f]{32}$/;
 const CALL_SID = /^CA[0-9a-f]{32}$/;
 
