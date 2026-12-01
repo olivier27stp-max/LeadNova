@@ -105,5 +105,12 @@ export async function callCard(workspaceId: string, prospectId: string) {
     take: 20,
     select: { id: true, createdAt: true, outcome: true, whoAnswered: true, notes: true },
   });
-  return { prospect: p, emails, calls };
+  // Enregistrements prêts (l'audio passe par /api/calls/recordings/[id], jamais un lien Twilio)
+  const recordings = await prisma.callRecording.findMany({
+    where: { workspaceId, prospectId: p.id, status: "COMPLETED" },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    select: { id: true, createdAt: true, durationSec: true },
+  });
+  return { prospect: p, emails, calls, recordings };
 }

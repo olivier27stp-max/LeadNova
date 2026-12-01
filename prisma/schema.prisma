@@ -204,6 +204,7 @@ model Prospect {
   workspace        Workspace?      @relation(fields: [workspaceId], references: [id])
   emailActivities  EmailActivity[]
   callLogs         CallLog[]
+  callRecordings   CallRecording[]
   campaignContacts CampaignContact[]
   funnelProspect   FunnelProspect?
 
@@ -767,6 +768,27 @@ model CallLog {
   @@index([prospectId])
   @@index([workspaceId, createdAt])
   @@map("call_logs")
+}
+
+/// Enregistrement d'un appel du dialer : Twilio garde l'audio (servi par /api/calls/recordings/[id], jamais en direct),
+/// LeadNova garde le lien appel ↔ prospect. Ligne créée au départ de l'appel, complétée quand Twilio prévient.
+model CallRecording {
+  id           String    @id @default(cuid())
+  workspaceId  String
+  prospectId   String?
+  userId       String?
+  callSid      String    @unique // appel parent (navigateur → Twilio), celui que Twilio renvoie avec l'enregistrement
+  toNumber     String?
+  recordingSid String?   @unique
+  status       String    @default("PENDING") // PENDING | COMPLETED | ABSENT
+  durationSec  Int?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  prospect     Prospect? @relation(fields: [prospectId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, prospectId, createdAt])
+  @@map("call_recordings")
 }
 
 // File d'envoi des notifications Slack (une ligne = un message). La clé (workspaceId, dedupeKey)
