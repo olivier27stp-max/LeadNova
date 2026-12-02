@@ -72,3 +72,23 @@ export const CALL_INFO_STAGE: Record<CallInfo, "DEMO_BOOKED" | "WON" | "LOST" | 
 
 /** Colonne « Appels » : le dernier appel a-t-il eu une réponse ? */
 export const NO_ANSWER_OUTCOMES = ["NO_ANSWER", "VOICEMAIL"] as const;
+
+// ─── Relance du « Follow up » (page Appels) ───────────────
+/** Délais proposés pour relancer un « Follow up » (jours) */
+export const FOLLOW_UP_DELAYS = [1, 2, 3, 7, 14, 30] as const;
+
+/** Jours avant la relance, en dates du calendrier local : 0 = aujourd'hui, négatif = en retard. */
+export function daysUntil(iso: string, today: Date = new Date()): number {
+  const d = new Date(iso);
+  const a = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  const b = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((a - b) / 86_400_000);
+}
+
+/** Libellé court (ligne du tableau) et ton : à venir, aujourd'hui, en retard */
+export function followUpBadge(days: number): { label: string; tone: "future" | "today" | "late" } {
+  if (days > 1) return { label: `Relance dans ${days} j`, tone: "future" };
+  if (days === 1) return { label: "Relance demain", tone: "future" };
+  if (days === 0) return { label: "Relance aujourd'hui", tone: "today" };
+  return { label: `Relance en retard de ${-days} j`, tone: "late" };
+}

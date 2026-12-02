@@ -180,6 +180,9 @@ export function createFakePrisma() {
       if ((args.select?.prospect || args.include?.prospect) && name !== "prospect") {
         rows = rows.map((r) => Object.assign(r, { prospect: t("prospect").find((p) => p.id === r.prospectId) ?? null }));
       }
+      if ((args.select?.campaign || args.include?.campaign) && name !== "campaign") {
+        rows = rows.map((r) => Object.assign(r, { campaign: t("campaign").find((c) => c.id === r.campaignId) ?? null }));
+      }
       if (args.orderBy) {
         const [[key, dir]] = Object.entries(args.orderBy);
         rows = [...rows].sort((a, b) => ((a[key] as number) > (b[key] as number) ? 1 : -1) * (dir === "desc" ? -1 : 1));

@@ -19,7 +19,7 @@ export async function GET(request: NextRequest) {
       select: {
         id: true, companyName: true, ownerName: true, city: true, email: true, emailGuessed: true, phone: true,
         reviewCount: true, emailStatus: true, salesStage: true,
-        lastCallAt: true, lastCallOutcome: true, callInfo: true, callDetails: true, callFavorite: true,
+        lastCallAt: true, lastCallOutcome: true, callInfo: true, callDetails: true, callFavorite: true, callbackAt: true,
       },
     });
 

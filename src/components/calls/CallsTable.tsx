@@ -6,9 +6,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Phone, Search, Star } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { CALL_INFO, CONNECTED_OUTCOMES, NO_ANSWER_OUTCOMES, type CallInfo } from "@/lib/call-options";
+import { CALL_INFO, CONNECTED_OUTCOMES, FOLLOW_UP_DELAYS, NO_ANSWER_OUTCOMES, daysUntil, followUpBadge, type CallInfo } from "@/lib/call-options";
 import { ToastContainer } from "@/components/ui/toast";
-import { CallPanel } from "./CallPanel";
+import { CallPanel, FOLLOW_UP_TONE, type CardSync } from "./CallPanel";
 import { useDialer, type Dialer } from "./dialer";
 import { RecordingSettings } from "./RecordingSettings";
 import { RecordingPlay, stopRecordingAudio } from "./RecordingPlay";
@@ -33,6 +33,8 @@ export interface CallRow {
   callInfo: CallInfo | null;
   callDetails: string | null;
   callFavorite: boolean;
+  /** Relance (Follow up) ou rappel prévu */
+  callbackAt: string | null;
   callCount: number;
   /** Enregistrements prêts : nombre, le plus récent (id, durée en s) */
   recordingCount: number;
@@ -48,6 +50,20 @@ const EMAIL_STATUS: Record<string, { label: string; cls: string }> = {
   disposable: { label: "Jetable", cls: "bg-danger-subtle text-danger" },
   unknown: { label: "Inconnu", cls: "bg-background-subtle text-foreground-muted" },
 };
+
+/** Date du jour (minuit local), mise à jour à minuit et au retour sur l'onglet : les « Relance dans N j » se recalculent */
+function useToday(): number {
+  const [today, setToday] = useState(() => new Date().setHours(0, 0, 0, 0));
+  useEffect(() => {
+    const check = () => setToday(new Date().setHours(0, 0, 0, 0));
+    const next = new Date(today);
+    next.setDate(next.getDate() + 1);
+    const timer = setTimeout(check, Math.max(1_000, next.getTime() - Date.now() + 1_000));
+    document.addEventListener("visibilitychange", check);
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", check); };
+  }, [today]);
+  return today;
+}
 
 const INFO_CLS: Record<CallInfo, string> = {
   FOLLOW_UP: "bg-primary-subtle text-primary border-primary/40",
@@ -86,9 +102,10 @@ function DetailsCell({ value, onSave }: { value: string | null; onSave: (v: stri
 }
 
 const Row = memo(function Row({
-  r, index, active, onCall, onInfo, onDetails, onFavorite, onOpen, onDial,
+  r, index, active, today, onCall, onInfo, onFollowUp, onDetails, onFavorite, onOpen, onDial,
 }: {
-  r: CallRow; index: number; active: boolean;
+  r: CallRow; index: number; active: boolean; today: number;
+  onFollowUp: (id: string, days: number | null) => void;
   onCall: (id: string, answered: boolean) => void;
   onInfo: (id: string, info: CallInfo | null) => void;
   onDetails: (id: string, text: string) => void;
@@ -182,6 +199,29 @@ const Row = memo(function Row({
           <option value="">—</option>
           {(Object.keys(CALL_INFO) as CallInfo[]).map((k) => <option key={k} value={k}>{CALL_INFO[k]}</option>)}
         </select>
+        {r.callInfo === "FOLLOW_UP" && (r.callbackAt ? (() => {
+          const b = followUpBadge(daysUntil(r.callbackAt, new Date(today)));
+          return (
+            <button
+              type="button"
+              onClick={() => onOpen(r.id)}
+              title={`Relance le ${new Date(r.callbackAt).toLocaleDateString("fr-CA", { weekday: "long", day: "numeric", month: "long" })} — ouvrir la fiche pour changer`}
+              className={cn("mt-1 block whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums", FOLLOW_UP_TONE[b.tone])}
+            >
+              ⏱ {b.label}
+            </button>
+          );
+        })() : (
+          <select
+            value=""
+            onChange={(e) => { if (e.target.value) onFollowUp(r.id, Number(e.target.value)); }}
+            aria-label="Délai de relance"
+            className="mt-1 block h-6 rounded border border-dashed border-primary/40 bg-transparent px-1 text-[10px] text-primary focus:outline-none"
+          >
+            <option value="">Relancer dans…</option>
+            {FOLLOW_UP_DELAYS.map((d) => <option key={d} value={d}>{d} jour{d > 1 ? "s" : ""}</option>)}
+          </select>
+        ))}
       </td>
       <td className="px-2 py-1.5">
         <DetailsCell key={r.callDetails ?? ""} value={r.callDetails} onSave={(v) => onDetails(r.id, v)} />
@@ -285,7 +325,8 @@ export function CallsTable() {
       return;
     }
     const out = await res.json();
-    patchRow(id, { salesStage: out.salesStage ?? null });
+    patchRow(id, { salesStage: out.salesStage ?? null, ...("callbackAt" in out ? { callbackAt: out.callbackAt } : {}) });
+    setReloadKey((k) => k + 1); // la fiche ouverte relit son étape et son rappel
     if (info === "DEMO_BOOKED") showToast("Booked demo → Pipeline : « Closing call prévu »", "success");
     if (info === "CLOSED") showToast("Closed → Pipeline : « Payant »", "success");
     if (info === "NOT_INTERESTED") showToast("Not interested → Pipeline : « Perdu »", "success");
@@ -320,16 +361,38 @@ export function CallsTable() {
     setOpenId(id);
     if (r?.phone) dialer.call(r.phone, r.id);
   }, [dialer]);
-  // Fiche relue (après un appel, l'enregistrement arrive de Twilio) : la colonne « Enregistrement » suit
-  const onRecordings = useCallback((id: string, recs: Array<{ id: string; durationSec: number | null }>) => {
+  // Fiche relue (après un appel ; journal d'appel ou étape changés dans la fiche ; enregistrement arrivé de Twilio) :
+  // la ligne suit. Le statut d'appel (Info) n'est pas repris : il est déjà à jour dans la ligne.
+  const onCardSync = useCallback((id: string, s: CardSync) => {
     setRows((list) => list.map((r) => {
       if (r.id !== id) return r;
-      const lastId = recs[0]?.id ?? null;
-      const count = recs.length >= 20 ? Math.max(r.recordingCount, recs.length) : recs.length; // fiche limitée à 20
-      if (r.lastRecordingId === lastId && r.recordingCount === count) return r;
-      return { ...r, recordingCount: count, lastRecordingId: lastId, lastRecordingSec: recs[0]?.durationSec ?? null };
+      const lastId = s.recordings[0]?.id ?? null;
+      const count = s.recordings.length >= 20 ? Math.max(r.recordingCount, s.recordings.length) : s.recordings.length; // fiche limitée à 20
+      const next: CallRow = {
+        ...r,
+        recordingCount: count, lastRecordingId: lastId, lastRecordingSec: s.recordings[0]?.durationSec ?? null,
+        callbackAt: s.callbackAt, salesStage: s.salesStage, lastCallOutcome: s.lastCallOutcome, lastCallAt: s.lastCallAt, callCount: s.callCount,
+      };
+      const same = (Object.keys(next) as (keyof CallRow)[]).every((k) => next[k] === r[k]);
+      return same ? r : next;
     }));
   }, []);
+  // Relance du « Follow up » : dans N jours (null = retirée)
+  const onFollowUp = useCallback(async (id: string, days: number | null) => {
+    const res = await fetch("/api/calls/prospect", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prospectId: id, followUpDays: days }),
+    }).catch(() => null);
+    if (!res?.ok) {
+      showToast("Relance non enregistrée", "error");
+      return;
+    }
+    const out = await res.json();
+    patchRow(id, { callbackAt: out.callbackAt ?? null });
+    setReloadKey((k) => k + 1);
+  }, [showToast]);
+  const today = useToday();
   const openIndex = openId ? visible.findIndex((r) => r.id === openId) : -1;
   const openRow = openId ? rows.find((r) => r.id === openId) ?? null : null;
   const goTo = useCallback((delta: number) => {
@@ -449,7 +512,7 @@ export function CallsTable() {
               </td></tr>
             ) : (
               visible.map((r, i) => (
-                <Row key={r.id} r={r} index={i} active={r.id === openId} onCall={onCall} onInfo={onInfo} onDetails={onDetails} onFavorite={onFavorite} onOpen={onOpen} onDial={onDial} />
+                <Row key={r.id} r={r} index={i} active={r.id === openId} today={today} onCall={onCall} onInfo={onInfo} onFollowUp={onFollowUp} onDetails={onDetails} onFavorite={onFavorite} onOpen={onOpen} onDial={onDial} />
               ))
             )}
           </tbody>
@@ -470,7 +533,9 @@ export function CallsTable() {
           onInfo={onInfo}
           onDetails={onDetails}
           onFavorite={onFavorite}
-          onRecordings={onRecordings}
+          onFollowUp={onFollowUp}
+          onCardSync={onCardSync}
+          today={today}
           reloadKey={reloadKey}
         />
       )}
