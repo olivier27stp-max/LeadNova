@@ -80,6 +80,20 @@ test("catégories Google du métier : « Entrepreneur en toiture » d'abord, san
   assert.deepEqual((await expandSearchTerms("ws", KEYWORDS, false)).terms, KEYWORDS, "désactivé = comportement d'avant");
 });
 
+test("catégories : un signal doit commencer un mot (« entretoit » n'est pas de la toiture)", async () => {
+  // Mots-clés réels de la campagne « Isolation » (2026-12-02) : « entretoit » ajoutait « Entrepreneur en toiture » + « Couvreur »
+  const ISOLATION = ["isolation", "entrepreneur en isolation", "isolation de grenier / d'entretoit", "laine soufflée", "cellulose",
+    "uréthane giclé", "isolation thermique", "insulation contractor", "attic insulation", "spray foam", "blown-in insulation"];
+  const cats = dictionaryCategories(ISOLATION);
+  assert.ok(!cats.some((c) => /toiture|couvreur|roofing/i.test(c)), cats.join(", "));
+  assert.deepEqual((await expandSearchTerms("ws", ISOLATION, true)).added, [], "les 2 catégories d'isolation sont déjà tapées");
+  assert.deepEqual(dictionaryCategories(["isolation d'entretoit"]), ["Entrepreneur en isolation", "Insulation contractor"]);
+  assert.deepEqual(dictionaryCategories(["déménagement"]), ["Entreprise de déménagement", "Moving company"], "« menage » dans « déménagement » n'est pas du ménage");
+  // Les débuts de mot marchent toujours (tiret, apostrophe, préfixe)
+  assert.deepEqual(dictionaryCategories(["sous-toiture"]), ["Entrepreneur en toiture", "Couvreur", "Roofing contractor"]);
+  assert.deepEqual(dictionaryCategories(["l'élagage"]), ["Service d'élagage", "Tree service"]);
+});
+
 test("ville ciblée : Saint-Nicéphore → Drummondville, Chicoutimi → Saguenay ; une ville lointaine garde la sienne", () => {
   assert.equal(targetCityFor("Saint-Nicéphore", ["Drummondville"], "Drummondville"), "Drummondville");
   assert.equal(targetCityFor("Chicoutimi", ["Saguenay"], "Saguenay"), "Saguenay");
