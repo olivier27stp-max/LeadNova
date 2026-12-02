@@ -1,17 +1,17 @@
 "use client";
 
-// Panneau de progression TOUJOURS visible (en haut à droite, sous l'en-tête, sur toutes les pages) :
-// découverte et enrichissement. Monté dans le layout, il reste affiché en changeant de page.
+// Progression TOUJOURS visible : une bande intégrée à l'en-tête (collant en haut de toutes les pages), sous le
+// menu, seulement quand une découverte ou un enrichissement tourne. Elle ne recouvre jamais la page (elle fait
+// partie de l'en-tête) et reste affichée en changeant de page.
 // La découverte est suivie ici directement côté serveur (GET /api/prospects/discover) : peu importe la page
 // ou l'onglet qui l'a lancée. L'enrichissement vient de EnrichmentProvider (même suivi que les pages).
-// Réductible en pastille ; le choix est gardé (localStorage « leadnova.jobsDock.minimized »).
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEnrichment } from "./EnrichmentProvider";
 import { computeEta } from "@/lib/eta-calculator";
-import { JOBS_CHANGED_EVENT, type JobsChangedDetail } from "@/lib/jobs-events";
+import { JOBS_CHANGED_EVENT, announceDiscovery, requestDiscoveryLive, type JobsChangedDetail } from "@/lib/jobs-events";
 import { cn } from "@/lib/utils";
 
 const RUNNING_POLL_MS = 2000;
@@ -21,13 +21,12 @@ const IDLE_POLL_MS = 10_000;
 const FINISHED_VISIBLE_MS = 15_000;
 /** « Démarrage… » abandonné si aucune découverte n'apparaît (lancement refusé, réseau) */
 const STARTING_TIMEOUT_MS = 60_000;
-const MINIMIZED_KEY = "leadnova.jobsDock.minimized";
-const HIDDEN_ON = ["/login", "/register", "/forgot-password", "/reset-password", "/payment"];
 
 type DiscoveryStatus = "idle" | "running" | "done" | "cancelled" | "error";
 interface DiscoveryView {
   status: DiscoveryStatus;
   jobId?: string;
+  batchId?: string;
   newCount: number;
   knownCount?: number;
   filteredOut: number;
@@ -109,7 +108,11 @@ function useDiscoveryWatch() {
         inFlight = true;
         try {
           const res = await fetch("/api/prospects/discover");
-          if (res.ok && !cancelled) running = apply(await res.json());
+          if (res.ok && !cancelled) {
+            const data: DiscoveryView = await res.json();
+            running = apply(data);
+            announceDiscovery({ status: data.status, batchId: data.batchId }); // /prospects suit sans relire le serveur
+          }
         } catch { /* réseau : prochaine vérification */ }
         inFlight = false;
       }
@@ -168,10 +171,12 @@ function StopButton({ onStop }: { onStop: () => void | Promise<void> }) {
   );
 }
 
-function JobRow({ state, title, href, percent, detail, eta, onStop, onDismiss }: {
+function JobRow({ state, title, href, onTitleClick, percent, detail, eta, onStop, onDismiss }: {
   state: RowState;
   title: string;
   href?: string;
+  /** À la place d'un lien (on est déjà sur la page) */
+  onTitleClick?: () => void;
   percent: number | null;
   detail: string;
   eta?: string | null;
@@ -179,56 +184,46 @@ function JobRow({ state, title, href, percent, detail, eta, onStop, onDismiss }:
   onDismiss?: () => void;
 }) {
   const bar = state === "running" ? "bg-primary" : state === "done" ? "bg-success" : state === "cancelled" ? "bg-warning" : "bg-danger";
+  const titleClass = "text-xs font-semibold text-foreground whitespace-nowrap shrink-0";
   return (
-    <div className="px-3 py-2.5">
-      <div className="flex items-center gap-2">
-        {state === "running" ? (
-          <span className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin shrink-0" />
-        ) : (
-          <span className={cn("w-2 h-2 rounded-full shrink-0", bar)} />
-        )}
-        {href ? (
-          <Link href={href} className="text-xs font-semibold text-foreground hover:underline truncate flex-1">{title}</Link>
-        ) : (
-          <span className="text-xs font-semibold text-foreground truncate flex-1">{title}</span>
-        )}
-        {percent != null && state === "running" && <span className="text-xs font-mono font-bold text-foreground-secondary shrink-0">{percent} %</span>}
-        {state === "running" && onStop && <StopButton onStop={onStop} />}
-        {state !== "running" && onDismiss && (
-          <button onClick={onDismiss} className="text-foreground-muted hover:text-foreground text-sm leading-none px-0.5 shrink-0" title="Fermer">×</button>
-        )}
-      </div>
-      <div className="mt-1.5 h-1.5 rounded-full bg-background-muted overflow-hidden">
+    <div className="flex items-center gap-2.5 min-w-0 h-7">
+      {state === "running" ? (
+        <span className="w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin shrink-0" />
+      ) : (
+        <span className={cn("w-2 h-2 rounded-full shrink-0", bar)} />
+      )}
+      {href ? (
+        <Link href={href} className={cn(titleClass, "hover:underline")}>{title}</Link>
+      ) : onTitleClick ? (
+        <button onClick={onTitleClick} className={cn(titleClass, "hover:underline")}>{title}</button>
+      ) : (
+        <span className={titleClass}>{title}</span>
+      )}
+      {percent != null && state === "running" && <span className="text-xs font-mono font-bold text-foreground-secondary shrink-0">{percent} %</span>}
+      <div className="w-16 sm:w-28 h-1.5 rounded-full bg-background-muted overflow-hidden shrink-0">
         <div
           className={cn("h-full rounded-full transition-all duration-500 ease-out", bar, percent == null && state === "running" && "animate-pulse")}
           style={{ width: `${state === "running" ? (percent ?? 15) : 100}%` }}
         />
       </div>
-      <div className="mt-1 flex items-start gap-2 text-[11px] text-foreground-muted">
-        <span className={cn("line-clamp-2 break-words min-w-0 flex-1", state === "error" && "text-danger")} title={detail}>{detail}</span>
-        {eta && state === "running" && <span className="shrink-0">{eta}</span>}
-      </div>
+      <span className={cn("text-[11px] text-foreground-muted truncate min-w-0 flex-1", state === "error" && "text-danger")} title={detail}>{detail}</span>
+      {eta && state === "running" && <span className="hidden sm:inline text-[11px] text-foreground-muted whitespace-nowrap shrink-0">{eta}</span>}
+      {state === "running" && onStop && <StopButton onStop={onStop} />}
+      {state !== "running" && onDismiss && (
+        <button onClick={onDismiss} className="text-foreground-muted hover:text-foreground text-sm leading-none px-0.5 shrink-0" title="Fermer">×</button>
+      )}
     </div>
   );
 }
 
+/** Bande de progression intégrée à l'en-tête (src/components/Header.tsx), sous le menu : rien quand aucune tâche. */
 export default function GlobalJobsDock() {
   const pathname = usePathname();
   const { enrichProgress, stopEnrichment, dismiss: dismissEnrich } = useEnrichment();
   const discovery = useDiscoveryWatch();
-  const [minimized, setMinimized] = useState(() => {
-    if (typeof window === "undefined") return false;
-    try { return localStorage.getItem(MINIMIZED_KEY) === "1"; } catch { return false; }
-  });
-  const toggle = (value: boolean) => {
-    setMinimized(value);
-    try { localStorage.setItem(MINIMIZED_KEY, value ? "1" : "0"); } catch { /* navigation privée */ }
-  };
-
-  if (HIDDEN_ON.some((p) => pathname === p || pathname.startsWith(p + "/"))) return null;
 
   const toProspects = pathname === "/prospects" ? undefined : "/prospects";
-  const rows: { pill: string; node: React.ReactNode }[] = [];
+  const rows: React.ReactNode[] = [];
 
   // Découverte
   const d = discovery.view;
@@ -245,27 +240,23 @@ export default function GlobalJobsDock() {
       : state === "error"
         ? d.error || "La découverte a échoué."
         : `${nouveaux(d.newCount)}${d.knownCount ? `, ${d.knownCount} déjà connus` : ""}${d.filteredOut ? `, ${d.filteredOut} rejetés` : ""}`;
-    rows.push({
-      pill: state === "running" ? `Découverte ${percent ?? 0} %` : title,
-      node: (
-        <JobRow
-          key={`discovery-${d.jobId}`}
-          state={state}
-          title={title}
-          href={toProspects}
-          percent={percent}
-          detail={detail}
-          eta={remainingLabel(d.completedCities, d.totalCities, d.startedAt)}
-          onStop={discovery.stop}
-          onDismiss={() => discovery.close(d.jobId)}
-        />
-      ),
-    });
+    rows.push(
+      <JobRow
+        key={`discovery-${d.jobId}`}
+        state={state}
+        title={title}
+        // Lien / clic : liste « en direct » des prospects trouvés (vue de /prospects)
+        href={toProspects && "/prospects?live=1"}
+        onTitleClick={!toProspects && d.batchId ? () => requestDiscoveryLive(d.batchId!) : undefined}
+        percent={percent}
+        detail={detail}
+        eta={remainingLabel(d.completedCities, d.totalCities, d.startedAt)}
+        onStop={discovery.stop}
+        onDismiss={() => discovery.close(d.jobId)}
+      />
+    );
   } else if (discovery.starting) {
-    rows.push({
-      pill: "Découverte : démarrage…",
-      node: <JobRow key="discovery-starting" state="running" title="Découverte : démarrage…" percent={null} detail="Préparation des recherches" />,
-    });
+    rows.push(<JobRow key="discovery-starting" state="running" title="Découverte : démarrage…" percent={null} detail="Préparation des recherches" />);
   }
 
   // Enrichissement
@@ -284,48 +275,26 @@ export default function GlobalJobsDock() {
     const detail = state === "running"
       ? [`${processed}/${e.target}`, e.currentProspect || null].filter(Boolean).join(" · ")
       : counts || `${processed}/${e.target}`;
-    rows.push({
-      pill: state === "running" ? `Enrichissement ${percent ?? 0} %` : title,
-      node: (
-        <JobRow
-          key={`enrich-${e.startedAt}`}
-          state={state}
-          title={title}
-          href={e.kind === "deep" ? (pathname === "/email-verifier" ? undefined : "/email-verifier") : toProspects}
-          percent={percent}
-          detail={detail}
-          eta={remainingLabel(processed, e.target, e.startedAt)}
-          onStop={stopEnrichment}
-          onDismiss={dismissEnrich}
-        />
-      ),
-    });
-  }
-
-  if (rows.length === 0) return null;
-  const anyRunning = (d?.status === "running") || discovery.starting || e?.status === "running";
-
-  if (minimized) {
-    return (
-      <button
-        onClick={() => toggle(false)}
-        title="Afficher la progression"
-        className="fixed top-14 right-4 z-40 flex items-center gap-2 rounded-full px-3 py-1.5 shadow-lg border border-border bg-card hover:bg-card-hover transition-colors max-w-[calc(100vw-2rem)]"
-      >
-        <span className={cn("w-2 h-2 rounded-full shrink-0", anyRunning ? "bg-primary animate-pulse" : "bg-success")} />
-        <span className="text-xs font-medium text-foreground-secondary truncate">{rows.map((r) => r.pill).join(" · ")}</span>
-      </button>
+    rows.push(
+      <JobRow
+        key={`enrich-${e.startedAt}`}
+        state={state}
+        title={title}
+        href={e.kind === "deep" ? (pathname === "/email-verifier" ? undefined : "/email-verifier") : toProspects}
+        percent={percent}
+        detail={detail}
+        eta={remainingLabel(processed, e.target, e.startedAt)}
+        onStop={stopEnrichment}
+        onDismiss={dismissEnrich}
+      />
     );
   }
 
+  if (rows.length === 0) return null;
   return (
-    <div className="fixed top-14 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-xl shadow-lg border border-border bg-card overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-background-subtle border-b border-border">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-foreground-muted">Tâches en arrière-plan</span>
-        <button onClick={() => toggle(true)} className="text-foreground-muted hover:text-foreground px-1 text-sm leading-none" title="Réduire">−</button>
-      </div>
-      <div className="divide-y divide-border">
-        {rows.map((r) => r.node)}
+    <div data-jobs-strip className="border-t border-border">
+      <div className={cn("max-w-[1440px] mx-auto px-6 py-1 grid gap-x-8", rows.length > 1 && "lg:grid-cols-2")}>
+        {rows}
       </div>
     </div>
   );

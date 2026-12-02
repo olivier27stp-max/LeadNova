@@ -5,7 +5,6 @@ import { ThemeProvider, ThemeScript } from "@/components/ThemeProvider";
 import { LanguageProvider } from "@/components/LanguageProvider";
 import Header from "@/components/Header";
 import EnrichmentProvider from "@/components/EnrichmentProvider";
-import GlobalJobsDock from "@/components/GlobalJobsDock";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -43,7 +42,6 @@ export default function RootLayout({
               <Header />
               <main className="max-w-7xl mx-auto px-6 py-8">{children}</main>
             </div>
-            <GlobalJobsDock />
           </EnrichmentProvider>
           </LanguageProvider>
         </ThemeProvider>

@@ -49,6 +49,7 @@ export async function GET(request: NextRequest) {
     const yearTo = parseInt(searchParams.get("yearTo") || "", 10); // immatriculée en ou avant
     const sureOnly = searchParams.get("ageSure") === "1"; // exclut l'indice « nom de domaine »
     const tag = searchParams.get("tag"); // identifiant d'un tag (Paramètres → Prospects → Tags)
+    const batch = searchParams.get("batch"); // lot d'une découverte (importBatchId) : vue « en direct » de /prospects
     const search = searchParams.get("search");
     const page = parseInt(searchParams.get("page") || "1", 10);
     const limit = Math.min(parseInt(searchParams.get("limit") || "25", 10), 5000);
@@ -61,6 +62,7 @@ export async function GET(request: NextRequest) {
     if (workspaceId) where.workspaceId = workspaceId;
     if (status) where.status = status;
     if (tag) where.tags = { has: tag };
+    if (batch) where.importBatchId = batch;
     if (source) where.source = source;
     if (contactType) where.contactType = contactType;
     if (emailStatus === "unknown") where.OR = [{ emailStatus: "unknown" }, { emailStatus: null }];

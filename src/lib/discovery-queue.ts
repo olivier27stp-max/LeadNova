@@ -298,6 +298,8 @@ export async function cancelDiscovery(workspaceId: string, kind: "discover" | "b
 export interface DiscoveryProgressView {
   status: "idle" | "running" | "done" | "error" | "cancelled";
   jobId?: string;
+  /** Lot des prospects créés par cette découverte (Prospect.importBatchId) : vue « en direct » de /prospects */
+  batchId?: string;
   target: number;
   found: number;
   newCount: number;
@@ -327,6 +329,7 @@ export async function getDiscoveryProgress(workspaceId: string, kind: "discover"
   return {
     status,
     jobId: job.id,
+    batchId: job.batchId,
     target: job.target,
     found: job.foundCount,
     newCount: job.newCount,

@@ -8,7 +8,7 @@ import { CityDropdown } from "@/components/ui/city-dropdown";
 import JobProgressBar from "@/components/prospects/JobProgressBar";
 import ProspectInsights from "@/components/prospects/ProspectInsights";
 import { useEnrichment } from "@/components/EnrichmentProvider";
-import { notifyJobsChanged } from "@/lib/jobs-events";
+import { notifyJobsChanged, DISCOVERY_SEEN_EVENT, DISCOVERY_LIVE_EVENT, type DiscoverySeenDetail } from "@/lib/jobs-events";
 import { useTranslation } from "@/components/LanguageProvider";
 import { cn } from "@/lib/utils";
 import { TAG_COLOR_CLASSES, parseProspectTags, type ProspectTag } from "@/lib/prospect-tags";
@@ -282,9 +282,12 @@ const ProspectRow = memo(function ProspectRow({
   onCampaignChange,
   hiddenColumns,
   tagDefs,
+  fresh = false,
 }: {
   hiddenColumns: string;
   tagDefs: ProspectTag[];
+  /** Vue en direct : prospect qui vient d'arriver (surligné quelques secondes) */
+  fresh?: boolean;
   prospect: ProspectListItem;
   rowIndex: number;
   actionLoading: string | null;
@@ -302,7 +305,7 @@ const ProspectRow = memo(function ProspectRow({
   return (
     <tr
       data-row-idx={rowIndex - 1}
-      className={`border-b border-border hover:bg-card-hover cursor-pointer ${selected ? "bg-primary-subtle" : ""}`}
+      className={`border-b border-border hover:bg-card-hover cursor-pointer ${selected ? "bg-primary-subtle" : fresh ? "fresh-row" : ""}`}
       onClick={() => onSelect(prospect)}
     >
       <td className="px-4 py-3 text-xs text-foreground-muted text-right">{rowIndex}</td>
@@ -499,8 +502,17 @@ export default function ProspectsPage() {
     totalCities: number;
     completedCities: number;
     error?: string;
+    /** Lot des prospects créés par cette découverte (importBatchId) */
+    batchId?: string;
   } | null>(null);
   const [showRejections, setShowRejections] = useState(false);
+  // Vue « en direct » : les prospects créés par la découverte (son lot), les plus récents en haut, rafraîchis
+  // à mesure qu'ils arrivent. Le filtre Campagne ne les montrerait pas avant la fin : la découverte ne les
+  // rattache à la campagne qu'une fois terminée.
+  const [liveBatch, setLiveBatch] = useState<string | null>(null);
+  const liveBatchRef = useRef<string | null>(null);
+  useEffect(() => { liveBatchRef.current = liveBatch; }, [liveBatch]);
+  const autoLiveRef = useRef(false); // passer en direct dès que le lot de la découverte demandée est connu
   // Enrichment state from global context (persists across navigation)
   const { enrichProgress, isRunning: isEnrichRunning, startPolling: startEnrichPolling, setOptimisticProgress: setEnrichProgress } = useEnrichment();
 
@@ -573,7 +585,7 @@ export default function ProspectsPage() {
   // Clear selection when search or filters change
   useEffect(() => {
     setSelectedIds(new Set());
-  }, [searchQuery, statusFilter, sourceFilter, contactTypeFilter, cityFilter, campaignFilter, formFilter, industryGroupFilter, crmFilter, reachFilter, minScoreFilter, reviewsFilter, ownerFilter, tagFilter, minChanceFilter, engagementFilter, callbackFilter, ageFilter, yearFrom, yearTo, ageSureOnly]);
+  }, [searchQuery, statusFilter, sourceFilter, contactTypeFilter, cityFilter, campaignFilter, liveBatch, formFilter, industryGroupFilter, crmFilter, reachFilter, minScoreFilter, reviewsFilter, ownerFilter, tagFilter, minChanceFilter, engagementFilter, callbackFilter, ageFilter, yearFrom, yearTo, ageSureOnly]);
 
   // Debounce search for server fetch only (local filter uses searchQuery directly)
   const searchTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -601,7 +613,8 @@ export default function ProspectsPage() {
     if (statusFilter) params.set("status", statusFilter);
     if (sourceFilter) params.set("source", sourceFilter);
     if (contactTypeFilter) params.set("contactType", contactTypeFilter);
-    if (camp) params.set("campaignId", camp);
+    if (liveBatch) params.set("batch", liveBatch); // en direct : le lot de la découverte, pas la campagne
+    else if (camp) params.set("campaignId", camp);
     if (formFilter) params.set("formStatus", formFilter);
     if (industryGroupFilter) params.set("industryGroup", industryGroupFilter);
     if (crmFilter) params.set("competitorCrm", crmFilter);
@@ -617,12 +630,20 @@ export default function ProspectsPage() {
     if (ageSureOnly) params.set("ageSure", "1");
     if (callbackFilter) params.set("callback", "due");
     if (debouncedSearch) params.set("search", debouncedSearch);
-    if (sortBy) params.set("sortBy", sortBy);
-    if (sortOrder) params.set("sortOrder", sortOrder);
+    if (liveBatch) {
+      // Les derniers arrivés en haut
+      params.set("sortBy", "createdAt");
+      params.set("sortOrder", "desc");
+    } else {
+      if (sortBy) params.set("sortBy", sortBy);
+      if (sortOrder) params.set("sortOrder", sortOrder);
+    }
     return params.toString();
-  }, [statusFilter, sourceFilter, contactTypeFilter, campaignFilter, formFilter, industryGroupFilter, crmFilter, reachFilter, minScoreFilter, reviewsFilter, ownerFilter, tagFilter, callbackFilter, ageFilter, yearFrom, yearTo, ageSureOnly, debouncedSearch, sortBy, sortOrder]);
+  }, [statusFilter, sourceFilter, contactTypeFilter, campaignFilter, liveBatch, formFilter, industryGroupFilter, crmFilter, reachFilter, minScoreFilter, reviewsFilter, ownerFilter, tagFilter, callbackFilter, ageFilter, yearFrom, yearTo, ageSureOnly, debouncedSearch, sortBy, sortOrder]);
 
-  const applyListData = useCallback((data: ProspectsResponse) => {
+  const [shownListKey, setShownListKey] = useState("");
+  const applyListData = useCallback((data: ProspectsResponse, key: string) => {
+    setShownListKey(key);
     setProspects(data.prospects || []);
     setTotal(data.total || 0);
     if (data.scrapedToday !== undefined) setScrapedToday(data.scrapedToday);
@@ -646,7 +667,7 @@ export default function ProspectsPage() {
     const key = listKeyRef.current;
     const cached = listCache.current.get(key);
     if (cached) {
-      applyListData(cached); // affichage immédiat, la version fraîche suit
+      applyListData(cached, key); // affichage immédiat, la version fraîche suit
       setLoading(false);
     } else if (!hasLoadedOnce.current) {
       setLoading(true); // squelette seulement au tout premier chargement
@@ -668,7 +689,7 @@ export default function ProspectsPage() {
       listCache.current.set(key, data);
       if (listAbort.current !== controller) return; // une liste plus récente a été demandée
       if (listKeyRef.current !== key) return; // filtres changés entre-temps : cette liste n'est plus celle de l'écran
-      applyListData(data);
+      applyListData(data, key);
       hasLoadedOnce.current = true;
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -713,12 +734,12 @@ export default function ProspectsPage() {
   // Préchargement : dès l'arrivée (pendant que la question est affichée, la dernière campagne choisie
   // d'abord), sinon après le chargement de la liste affichée
   useEffect(() => {
-    if ((campaignChosen && loading) || campaigns.length === 0) return;
+    if ((campaignChosen && loading) || campaigns.length === 0 || liveBatch) return;
     const ids = campaigns.map((c) => c.id);
     const first = !campaignChosen && lastCampaignChoice && ids.includes(lastCampaignChoice) ? [lastCampaignChoice] : [];
     const t = setTimeout(() => { void prefetchCampaignLists([...first, ...ids.filter((id) => !first.includes(id))]); }, campaignChosen ? 800 : 0);
     return () => clearTimeout(t);
-  }, [loading, campaigns, prefetchCampaignLists, campaignChosen, lastCampaignChoice]);
+  }, [loading, campaigns, prefetchCampaignLists, campaignChosen, lastCampaignChoice, liveBatch]);
 
   // Fetch campaigns for dropdown
   useEffect(() => {
@@ -773,7 +794,8 @@ export default function ProspectsPage() {
     if (minChanceFilter) result = result.filter((p) => (p.conversion?.score ?? 0) >= Number(minChanceFilter));
     if (engagementFilter === "hot") result = result.filter((p) => p.engagement?.hot);
     else if (engagementFilter) result = result.filter((p) => (p.engagement?.score ?? 0) >= Number(engagementFilter));
-    if (sortBy === "conversion") {
+    if (liveBatch) { /* en direct : ordre d'arrivée du serveur */ }
+    else if (sortBy === "conversion") {
       const dir = sortOrder === "asc" ? 1 : -1;
       result = [...result].sort((a, b) => ((a.conversion?.score ?? 0) - (b.conversion?.score ?? 0)) * dir || b.leadScore - a.leadScore);
     } else if (sortBy === "engagement") {
@@ -803,14 +825,40 @@ export default function ProspectsPage() {
       }
       return false;
     });
-  }, [prospects, searchQuery, cityFilter, minChanceFilter, engagementFilter, sortBy, sortOrder]);
+  }, [prospects, searchQuery, cityFilter, minChanceFilter, engagementFilter, sortBy, sortOrder, liveBatch]);
+
+  // En direct : les prospects arrivés depuis le dernier rafraîchissement sont surlignés quelques secondes
+  // (comparaison avec les lignes déjà vues avec ces filtres ; rien au premier affichage ni après un changement
+  // de filtre, sinon les lignes révélées par le filtre passeraient pour des arrivées)
+  const [freshIds, setFreshIds] = useState<ReadonlySet<string>>(() => new Set());
+  const liveSeenRef = useRef<{ key: string | null; ids: Set<string> }>({ key: null, ids: new Set() });
+  // Minuterie hors de l'effet : un rafraîchissement sans nouveau prospect ne doit pas l'annuler
+  const freshTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(freshTimerRef.current), []);
+  useEffect(() => {
+    const clearFresh = () => {
+      clearTimeout(freshTimerRef.current);
+      setFreshIds((prev) => (prev.size ? new Set() : prev));
+    };
+    if (!liveBatch) { liveSeenRef.current = { key: null, ids: new Set() }; clearFresh(); return; }
+    if (shownListKey !== listKey) return; // la liste affichée n'est pas encore celle du direct
+    const seen = liveSeenRef.current;
+    const ids = prospects.map((p) => p.id);
+    if (seen.key !== listKey) { liveSeenRef.current = { key: listKey, ids: new Set(ids) }; clearFresh(); return; }
+    const fresh = ids.filter((id) => !seen.ids.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) seen.ids.add(id);
+    setFreshIds(new Set(fresh));
+    clearTimeout(freshTimerRef.current);
+    freshTimerRef.current = setTimeout(() => setFreshIds(new Set()), 4000);
+  }, [prospects, liveBatch, shownListKey, listKey]);
 
   // Affichage progressif : dessiner 1 000 lignes d'un coup rendait chaque changement de liste lent.
   // On montre les premières lignes tout de suite, la suite arrive en défilant.
   // (Ctrl+F ouvert : toutes les lignes, la recherche dans la page parcourt le tableau affiché.)
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
   const [renderListKey, setRenderListKey] = useState("");
-  const currentListKey = `${campaignFilter}|${statusFilter}|${sourceFilter}|${contactTypeFilter}|${formFilter}|${industryGroupFilter}|${crmFilter}|${reachFilter}|${minScoreFilter}|${reviewsFilter}|${ownerFilter}|${tagFilter}|${ageFilter}|${yearFrom}|${yearTo}|${ageSureOnly}|${callbackFilter}|${cityFilter}|${minChanceFilter}|${engagementFilter}|${searchQuery}|${sortBy}|${sortOrder}`;
+  const currentListKey = `${campaignFilter}|${liveBatch}|${statusFilter}|${sourceFilter}|${contactTypeFilter}|${formFilter}|${industryGroupFilter}|${crmFilter}|${reachFilter}|${minScoreFilter}|${reviewsFilter}|${ownerFilter}|${tagFilter}|${ageFilter}|${yearFrom}|${yearTo}|${ageSureOnly}|${callbackFilter}|${cityFilter}|${minChanceFilter}|${engagementFilter}|${searchQuery}|${sortBy}|${sortOrder}`;
   if (renderListKey !== currentListKey) {
     setRenderListKey(currentListKey);
     setRenderLimit(RENDER_STEP);
@@ -866,6 +914,22 @@ export default function ProspectsPage() {
     } catch { /* silencieux */ }
     fetchProspects();
   }, [fetchProspects]);
+
+  // Lien « voir en direct » du panneau de progression : /prospects?live=1. Pas de question « quelle campagne » :
+  // la vue en direct montre le lot de la découverte ; « Retour à ma liste » ramène à la dernière campagne choisie.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("live") !== "1") return;
+    autoLiveRef.current = true;
+    if (!campaignChosenRef.current) {
+      campaignChosenRef.current = true;
+      setCampaignFilter(readLastCampaignChoice() ?? "");
+      setCampaignChosen(true);
+    }
+    params.delete("live");
+    const rest = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (rest ? `?${rest}` : ""));
+  }, []);
 
   // Lien direct depuis la page Appels : /prospects?open=<id>
   useEffect(() => {
@@ -932,9 +996,14 @@ export default function ProspectsPage() {
         if (!res.ok) return;
         const data = await res.json();
         if (data.status === "running") {
-          // Nouveaux prospects enregistrés : rafraîchir la liste (au plus toutes les 5 s)
+          // Découverte demandée ici (ou par « voir en direct ») : afficher son lot dès qu'il est connu
+          if (autoLiveRef.current && data.batchId) {
+            autoLiveRef.current = false;
+            setLiveBatch(data.batchId);
+          }
+          // Nouveaux prospects enregistrés : rafraîchir la liste (en direct au plus toutes les 1,5 s, sinon 5 s)
           const n = data.newCount || 0;
-          if (n > liveNewCountRef.current && Date.now() - lastListRefreshRef.current > 5000) {
+          if (n > liveNewCountRef.current && Date.now() - lastListRefreshRef.current > (liveBatchRef.current ? 1500 : 5000)) {
             liveNewCountRef.current = n;
             lastListRefreshRef.current = Date.now();
             fetchProspects();
@@ -951,6 +1020,7 @@ export default function ProspectsPage() {
             startedAt: data.startedAt || Date.now(),
             totalCities: data.totalCities || 1,
             completedCities: data.completedCities || 0,
+            batchId: data.batchId,
           });
         } else if (data.status === "done" || data.status === "error" || data.status === "cancelled") {
           setDiscoverProgress({
@@ -966,8 +1036,10 @@ export default function ProspectsPage() {
             totalCities: data.totalCities || 1,
             completedCities: data.completedCities || 0,
             error: data.error,
+            batchId: data.batchId,
           });
           stopProgressPolling();
+          if (liveBatchRef.current) fetchProspects(); // en direct : liste finale (campagne rattachée à la fin)
         } else if (data.status === "idle") {
           // Le serveur ne connaît plus la recherche (redémarrage, mise en ligne) : ne pas laisser un compteur gelé
           stopProgressPolling();
@@ -994,9 +1066,36 @@ export default function ProspectsPage() {
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.status === "running") startProgressPolling();
+        // Arrivée par « voir en direct » (panneau de progression) : le lot de cette découverte, en cours ou terminée
+        if (autoLiveRef.current) {
+          autoLiveRef.current = false;
+          if (data?.batchId && data.status !== "idle") setLiveBatch(data.batchId);
+        }
       })
       .catch(() => {});
     return () => stopProgressPolling();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Découverte lancée ailleurs (autre onglet, autre page) pendant qu'on est ici : le panneau de progression
+  // la voit et le dit ; on démarre alors notre suivi (bandeau « Voir en direct », rafraîchissement de la liste).
+  // Clic sur la découverte dans le panneau : la liste passe en direct sur son lot.
+  useEffect(() => {
+    const onSeen = (e: Event) => {
+      const d = (e as CustomEvent<DiscoverySeenDetail>).detail;
+      if (d?.status === "running" && !progressIntervalRef.current) startProgressPolling();
+    };
+    const onLive = (e: Event) => {
+      const batchId = (e as CustomEvent<{ batchId?: string }>).detail?.batchId;
+      if (batchId) setLiveBatch(batchId);
+    };
+    window.addEventListener(DISCOVERY_SEEN_EVENT, onSeen);
+    window.addEventListener(DISCOVERY_LIVE_EVENT, onLive);
+    return () => {
+      window.removeEventListener(DISCOVERY_SEEN_EVENT, onSeen);
+      window.removeEventListener(DISCOVERY_LIVE_EVENT, onLive);
+    };
+    // startProgressPolling n'utilise que des références et des setters stables
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1026,6 +1125,7 @@ export default function ProspectsPage() {
     setActionLoading("discover");
     clearTimeout(discoverClearRef.current);
     setDiscoverProgress({ status: "running", target: targetCount, found: 0, newCount: 0, filteredOut: 0, currentCity: "...", round: 1, startedAt: Date.now(), totalCities: 1, completedCities: 0 });
+    autoLiveRef.current = true; // la liste passe « en direct » dès que la découverte est créée
     startProgressPolling();
     notifyJobsChanged({ discoveryStarting: true }); // panneau de progression : « démarrage… » tout de suite
 
@@ -1067,7 +1167,7 @@ export default function ProspectsPage() {
       stopProgressPolling();
       const finalStatus = data.cancelled ? "cancelled" : "done";
       const rejectedCount = data.rejected ?? data.filteredOut ?? 0;
-      setDiscoverProgress({ status: finalStatus, target: targetCount, found: data.total || data.found || 0, newCount: data.new || 0, filteredOut: rejectedCount, currentCity: "", round: data.rounds || 1, startedAt: discoverProgress?.startedAt || Date.now(), totalCities: discoverProgress?.totalCities || 1, completedCities: discoverProgress?.totalCities || 1 });
+      setDiscoverProgress({ status: finalStatus, target: targetCount, found: data.total || data.found || 0, newCount: data.new || 0, filteredOut: rejectedCount, currentCity: "", round: data.rounds || 1, startedAt: discoverProgress?.startedAt || Date.now(), totalCities: discoverProgress?.totalCities || 1, completedCities: discoverProgress?.totalCities || 1, batchId: data.batchId ?? undefined });
       fetchProspects();
       // Bilan affiché 5 s ; 2 min s'il y a des rejets (lien « Voir les entreprises rejetées »)
       clearTimeout(discoverClearRef.current);
@@ -1099,6 +1199,7 @@ export default function ProspectsPage() {
         );
       }
     } catch (error) {
+      autoLiveRef.current = false;
       stopProgressPolling();
       setDiscoverProgress(null);
       alert(error instanceof Error ? error.message : t("prospects", "errorDiscovery"));
@@ -2606,6 +2707,36 @@ export default function ProspectsPage() {
       )}
 
       {/* Progression de la découverte et de l'enrichissement : panneau global toujours visible (src/components/GlobalJobsDock.tsx) */}
+      {/* Découverte : liste « en direct » des prospects trouvés (lot de la découverte), ou retour à la liste habituelle */}
+      {(liveBatch || (discoverProgress?.status === "running" && discoverProgress.batchId)) && (() => {
+        const sameBatch = !!discoverProgress?.batchId && (!liveBatch || discoverProgress.batchId === liveBatch);
+        const running = sameBatch && discoverProgress?.status === "running";
+        const count = liveBatch ? total : discoverProgress?.newCount ?? 0;
+        return (
+          <div className={cn(
+            "mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 rounded-md border text-sm",
+            liveBatch ? "border-primary/30 bg-primary-subtle" : "border-border bg-background-subtle"
+          )}>
+            <span className={cn("w-2 h-2 rounded-full shrink-0", running ? "bg-danger animate-pulse" : "bg-success")} />
+            <span className="font-medium text-foreground">
+              {liveBatch ? (running ? "En direct : découverte en cours" : "Prospects de la dernière découverte") : "Découverte en cours"}
+            </span>
+            <span className="text-foreground-secondary">
+              {count} nouveau{count > 1 ? "x" : ""} prospect{count > 1 ? "s" : ""}{liveBatch ? "" : " jusqu'ici"}
+              {running && discoverProgress?.currentCity ? ` · ${discoverProgress.currentCity}` : ""}
+            </span>
+            {liveBatch && running && (
+              <span className="text-xs text-foreground-muted">Les derniers arrivés en haut. Ils sont ajoutés à la campagne à la fin de la découverte.</span>
+            )}
+            <button
+              onClick={() => setLiveBatch(liveBatch ? null : discoverProgress?.batchId ?? null)}
+              className="ml-auto text-xs font-medium text-primary hover:underline"
+            >
+              {liveBatch ? "Retour à ma liste" : "Voir en direct"}
+            </button>
+          </div>
+        );
+      })()}
       {discoverProgress && discoverProgress.status !== "running" && discoverProgress.filteredOut > 0 && (
         <div className="mb-3 flex justify-end">
           <button onClick={() => setShowRejections(true)} className="text-xs text-foreground-secondary hover:text-foreground underline">
@@ -2700,7 +2831,7 @@ export default function ProspectsPage() {
         </select>
         <select
           value={campaignFilter}
-          onChange={(e) => { setCampaignFilter(e.target.value); }}
+          onChange={(e) => { setCampaignFilter(e.target.value); setLiveBatch(null); }}
           className="border border-border rounded-md px-3 py-2 text-sm bg-background text-foreground"
         >
           <option value="">Toutes les campagnes</option>
@@ -3222,6 +3353,7 @@ export default function ProspectsPage() {
                   rowIndex={i + 1}
                   actionLoading={actionLoading}
                   selected={selectedIds.has(p.id)}
+                  fresh={!!liveBatch && freshIds.has(p.id)}
                   campaigns={campaigns}
                   onSelect={handleSelectProspect}
                   onToggleSelect={toggleSelect}
