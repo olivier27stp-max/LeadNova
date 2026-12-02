@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
+import { JOBS_CHANGED_EVENT } from "@/lib/jobs-events";
 
 // ---------- Types ----------
 export interface EnrichProgressData {
@@ -11,6 +12,8 @@ export interface EnrichProgressData {
   noData: number;
   currentProspect: string;
   startedAt: number;
+  /** enrich = enrichissement normal, deep = enrichissement approfondi (Vérificateur de courriels) */
+  kind?: "enrich" | "deep";
 }
 
 interface EnrichmentContextValue {
@@ -36,6 +39,8 @@ export function useEnrichment() {
 
 // ---------- Provider ----------
 const POLL_INTERVAL = 2000;
+/** Sans suivi actif : on vérifie quand même qu'aucun enrichissement n'a été lancé ailleurs (autre onglet, autre page) */
+const WATCH_INTERVAL = 10_000;
 
 export default function EnrichmentProvider({ children }: { children: React.ReactNode }) {
   const [enrichProgress, setEnrichProgress] = useState<EnrichProgressData | null>(null);
@@ -51,6 +56,8 @@ export default function EnrichmentProvider({ children }: { children: React.React
 
   const startPolling = useCallback(() => {
     stopPolling();
+    // Nouvel enrichissement moins de 8 s après le précédent : ne pas effacer sa progression
+    clearTimeout(dismissTimerRef.current);
     intervalRef.current = setInterval(async () => {
       try {
         const res = await fetch("/api/prospects/enrich");
@@ -66,6 +73,7 @@ export default function EnrichmentProvider({ children }: { children: React.React
             noData: data.noData || 0,
             currentProspect: data.currentProspect || "",
             startedAt: data.startedAt || Date.now(),
+            kind: data.kind,
           });
         } else if (data.status === "done" || data.status === "cancelled" || data.status === "error") {
           setEnrichProgress({
@@ -76,10 +84,11 @@ export default function EnrichmentProvider({ children }: { children: React.React
             noData: data.noData || 0,
             currentProspect: "",
             startedAt: data.startedAt || Date.now(),
+            kind: data.kind,
           });
           stopPolling();
-          // Auto-dismiss after 8 seconds
-          dismissTimerRef.current = setTimeout(() => setEnrichProgress(null), 8000);
+          // Bilan affiché 15 s (même durée que celui de la découverte dans le panneau de progression)
+          dismissTimerRef.current = setTimeout(() => setEnrichProgress(null), 15_000);
         } else if (data.status === "idle") {
           stopPolling();
           setEnrichProgress(null);
@@ -111,28 +120,43 @@ export default function EnrichmentProvider({ children }: { children: React.React
     setEnrichProgress(progress);
   }, []);
 
-  // On mount: check if enrichment is already running (e.g. started before navigation)
+  // Un enrichissement tourne déjà (lancé avant d'arriver, dans un autre onglet ou sur une autre page) :
+  // vérifié à l'arrivée, puis toutes les 10 s tant qu'aucun suivi n'est actif, au retour sur l'onglet
+  // et dès qu'une page signale un changement. Le panneau de progression ne le rate donc jamais.
   useEffect(() => {
-    fetch("/api/prospects/enrich")
-      .then((r) => r.ok ? r.json() : null)
-      .then((data) => {
-        if (data?.status === "running") {
-          setEnrichProgress({
-            status: "running",
-            target: data.target || 0,
-            enriched: data.enriched || 0,
-            failed: data.failed || 0,
-            noData: data.noData || 0,
-            currentProspect: data.currentProspect || "",
-            startedAt: data.startedAt || Date.now(),
-          });
-          startPolling();
-        }
-      })
-      .catch(() => {});
-    return () => stopPolling();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let cancelled = false;
+    const check = async () => {
+      if (intervalRef.current || document.visibilityState !== "visible") return; // déjà suivi / onglet caché
+      try {
+        const res = await fetch("/api/prospects/enrich");
+        const data = res.ok ? await res.json() : null;
+        if (cancelled || intervalRef.current || data?.status !== "running") return;
+        setEnrichProgress({
+          status: "running",
+          target: data.target || 0,
+          enriched: data.enriched || 0,
+          failed: data.failed || 0,
+          noData: data.noData || 0,
+          currentProspect: data.currentProspect || "",
+          startedAt: data.startedAt || Date.now(),
+          kind: data.kind,
+        });
+        startPolling();
+      } catch { /* réseau : prochaine vérification */ }
+    };
+    void check();
+    const watch = setInterval(check, WATCH_INTERVAL);
+    const onVisible = () => { if (document.visibilityState === "visible") void check(); };
+    window.addEventListener(JOBS_CHANGED_EVENT, check);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearInterval(watch);
+      window.removeEventListener(JOBS_CHANGED_EVENT, check);
+      document.removeEventListener("visibilitychange", onVisible);
+      stopPolling();
+    };
+  }, [startPolling, stopPolling]);
 
   const isRunning = enrichProgress?.status === "running";
 
