@@ -24,6 +24,7 @@ import ActivityBell from "@/components/ActivityBell";
 import AccountButton from "@/components/AccountButton";
 import WorkspaceSwitcher from "@/components/WorkspaceSwitcher";
 import DiscoveryCounter from "@/components/DiscoveryCounter";
+import GlobalJobsDock from "@/components/GlobalJobsDock";
 import SupportButton from "@/components/SupportButton";
 
 const NAV_KEYS = [
@@ -129,6 +130,8 @@ export default function Header() {
           <AccountButton />
         </div>
       </div>
+      {/* Découverte / enrichissement en cours : bande de progression toujours visible */}
+      <GlobalJobsDock />
     </nav>
   );
 }

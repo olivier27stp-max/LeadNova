@@ -194,3 +194,13 @@ select {
   -moz-appearance: none;
   appearance: none;
 }
+
+/* Vue « en direct » de /prospects : un prospect qui vient d'être trouvé est surligné puis s'estompe */
+@keyframes fresh-row {
+  from { background-color: var(--primary-subtle); }
+  to { background-color: transparent; }
+}
+.fresh-row { animation: fresh-row 4s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .fresh-row { animation: none; background-color: var(--primary-subtle); }
+}

@@ -23,8 +23,8 @@ Single-server, single-tenant. No auth. No edge functions. No streaming (except e
 src/app/layout.tsx
   └─ ThemeProvider       — light/dark/system via localStorage
   └─ EnrichmentProvider  — global enrichment job state (React Context)
-  └─ GlobalJobsDock     — panneau de progression toujours visible (découverte + enrichissement), toutes les pages
   └─ Header              — sticky nav: logo, nav links, theme toggle
+       └─ GlobalJobsDock — bande de progression sous le menu, toujours visible (découverte + enrichissement), toutes les pages
   └─ {children}          — page content (max-w-7xl)
 ```
 
