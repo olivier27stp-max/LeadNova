@@ -274,10 +274,7 @@ function EmailVerifierPage() {
   // Enrichment context
   const {
     enrichProgress,
-    isRunning: enrichIsRunning,
     startPolling: startEnrichPolling,
-    stopEnrichment,
-    dismiss: dismissEnrich,
   } = useEnrichment();
 
   // ─── Data loaders ──────────────────────────────────────
@@ -465,10 +462,6 @@ function EmailVerifierPage() {
     setRefreshing(false);
   }
 
-  async function handleStopEnrich() {
-    await stopEnrichment();
-  }
-
   // ─── Derived state ────────────────────────────────────
 
   const filteredProspects = prospects.filter(
@@ -509,27 +502,7 @@ function EmailVerifierPage() {
       )}
 
       <div className="space-y-6">
-        {/* Enrich progress bar */}
-        {enrichProgress && (
-          <JobProgressBar
-            data={{
-              type: "enrichment",
-              status: enrichProgress.status === "done" ? "completed" : enrichProgress.status === "cancelled" ? "cancelled" : enrichProgress.status === "error" ? "failed" : "running",
-              title: t("emailVerifier", "deepEnrichTitle"),
-              stepLabel: enrichProgress.currentProspect,
-              processed: enrichProgress.enriched + enrichProgress.failed + enrichProgress.noData,
-              total: enrichProgress.target,
-              startedAt: enrichProgress.startedAt,
-              secondaryLabel: [
-                enrichProgress.enriched > 0 ? `${enrichProgress.enriched} ${t("emailVerifier", "enriched")}` : null,
-                enrichProgress.noData > 0 ? `${enrichProgress.noData} ${t("emailVerifier", "noData")}` : null,
-                enrichProgress.failed > 0 ? `${enrichProgress.failed} ${t("emailVerifier", "failed")}` : null,
-              ].filter(Boolean).join(", ") || undefined,
-            }}
-            onStop={enrichIsRunning ? handleStopEnrich : undefined}
-            onDismiss={!enrichIsRunning ? dismissEnrich : undefined}
-          />
-        )}
+        {/* Progression de l'enrichissement approfondi : panneau global toujours visible (src/components/GlobalJobsDock.tsx) */}
 
         {/* Verify progress bar */}
         {verifyProgress && (

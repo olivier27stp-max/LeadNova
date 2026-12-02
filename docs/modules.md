@@ -146,7 +146,7 @@ POST /api/outreach/send    — send email via SMTP
 6. Set status to `ENRICHED`
 
 **Progress tracking:** `src/lib/enrich-progress.ts` (in-memory)
-**UI:** `EnrichmentProvider` + `GlobalEnrichmentBar` (real-time polling)
+**UI:** `EnrichmentProvider` + `GlobalJobsDock` (real-time polling, toutes les pages)
 
 ---
 

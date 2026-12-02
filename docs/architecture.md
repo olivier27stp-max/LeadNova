@@ -23,7 +23,7 @@ Single-server, single-tenant. No auth. No edge functions. No streaming (except e
 src/app/layout.tsx
   └─ ThemeProvider       — light/dark/system via localStorage
   └─ EnrichmentProvider  — global enrichment job state (React Context)
-  └─ GlobalEnrichmentBar — progress bar for active enrichment
+  └─ GlobalJobsDock     — panneau de progression toujours visible (découverte + enrichissement), toutes les pages
   └─ Header              — sticky nav: logo, nav links, theme toggle
   └─ {children}          — page content (max-w-7xl)
 ```
@@ -161,7 +161,7 @@ Client                          Server
   |← { status, enriched, total } |
   |                               |
 EnrichmentProvider (Context)      |
-  └─ updates GlobalEnrichmentBar  |
+  └─ updates GlobalJobsDock       |
 ```
 
 Files: `src/lib/enrich-progress.ts`, `src/lib/discovery-progress.ts`

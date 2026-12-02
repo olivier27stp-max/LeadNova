@@ -8,6 +8,7 @@ import { CityDropdown } from "@/components/ui/city-dropdown";
 import JobProgressBar from "@/components/prospects/JobProgressBar";
 import ProspectInsights from "@/components/prospects/ProspectInsights";
 import { useEnrichment } from "@/components/EnrichmentProvider";
+import { notifyJobsChanged } from "@/lib/jobs-events";
 import { useTranslation } from "@/components/LanguageProvider";
 import { cn } from "@/lib/utils";
 import { TAG_COLOR_CLASSES, parseProspectTags, type ProspectTag } from "@/lib/prospect-tags";
@@ -501,7 +502,7 @@ export default function ProspectsPage() {
   } | null>(null);
   const [showRejections, setShowRejections] = useState(false);
   // Enrichment state from global context (persists across navigation)
-  const { enrichProgress, isRunning: isEnrichRunning, startPolling: startEnrichPolling, stopEnrichment, dismiss: dismissEnrich, setOptimisticProgress: setEnrichProgress } = useEnrichment();
+  const { enrichProgress, isRunning: isEnrichRunning, startPolling: startEnrichPolling, setOptimisticProgress: setEnrichProgress } = useEnrichment();
 
   // Import
   const [showImportModal, setShowImportModal] = useState(false);
@@ -1026,13 +1027,14 @@ export default function ProspectsPage() {
     clearTimeout(discoverClearRef.current);
     setDiscoverProgress({ status: "running", target: targetCount, found: 0, newCount: 0, filteredOut: 0, currentCity: "...", round: 1, startedAt: Date.now(), totalCities: 1, completedCities: 0 });
     startProgressPolling();
+    notifyJobsChanged({ discoveryStarting: true }); // panneau de progression : « démarrage… » tout de suite
 
     try {
       const res = await fetch("/api/prospects/discover", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ city: city || "all", targetCount, campaignId: discoverCampaignId || undefined }),
-      });
+      }).finally(() => notifyJobsChanged()); // lancée ou refusée : le panneau relit le serveur
       // Réponse pas toujours en JSON (ex. « upstream error » du proxy) : ne pas planter sur le parse
       const startText = await res.text();
       let startData: { error?: string } = {};
@@ -2603,80 +2605,15 @@ export default function ProspectsPage() {
         </div>
       )}
 
-      {/* Discovery progress */}
-      {discoverProgress && (
-        <JobProgressBar
-          data={{
-            type: "discovery",
-            status: discoverProgress.status === "done" ? "completed"
-              : discoverProgress.status === "error" ? "failed"
-              : discoverProgress.status === "cancelled" ? "cancelled"
-              : "running",
-            title: discoverProgress.status === "running"
-              ? t("prospects", "searchInProgress")
-              : discoverProgress.status === "done"
-                ? t("prospects", "searchComplete")
-                : discoverProgress.status === "cancelled"
-                  ? t("prospects", "searchStopped")
-                  : t("prospects", "searchError"),
-            stepLabel: discoverProgress.currentCity
-              ? `${t("prospects", "analysis")} : ${discoverProgress.currentCity}`
-              : "",
-            processed: discoverProgress.newCount,
-            total: discoverProgress.target,
-            startedAt: discoverProgress.startedAt,
-            currentStep: discoverProgress.completedCities + 1,
-            totalSteps: discoverProgress.totalCities,
-            stepUnit: t("prospects", "city"),
-            secondaryLabel: `${discoverProgress.found} ${t("prospects", "found")}, ${discoverProgress.newCount} ${t("prospects", "newOnes")}${discoverProgress.filteredOut ? `, ${discoverProgress.filteredOut} non pertinents` : ""}${discoverProgress.filterPhase ? ` — ${discoverProgress.filterPhase}` : ""}${discoverProgress.round > 1 ? ` (round ${discoverProgress.round})` : ""}`,
-            error: discoverProgress.status === "error" ? discoverProgress.error || t("prospects", "errorDuringSearch") : undefined,
-          }}
-          onStop={async () => {
-            try { await fetch("/api/prospects/discover", { method: "DELETE" }); } catch {}
-          }}
-          onDismiss={() => setDiscoverProgress(null)}
-        />
-      )}
+      {/* Progression de la découverte et de l'enrichissement : panneau global toujours visible (src/components/GlobalJobsDock.tsx) */}
       {discoverProgress && discoverProgress.status !== "running" && discoverProgress.filteredOut > 0 && (
-        <div className="-mt-2 mb-3 flex justify-end">
+        <div className="mb-3 flex justify-end">
           <button onClick={() => setShowRejections(true)} className="text-xs text-foreground-secondary hover:text-foreground underline">
             Voir les {discoverProgress.filteredOut} entreprises rejetées par les filtres
           </button>
         </div>
       )}
       {showRejections && <DiscoveryRejections onClose={() => setShowRejections(false)} onRescued={() => fetchProspects()} />}
-
-      {/* Enrich progress */}
-      {enrichProgress && (() => {
-        const enrichProcessed = enrichProgress.enriched + enrichProgress.failed + enrichProgress.noData;
-        return (
-          <JobProgressBar
-            data={{
-              type: "enrichment",
-              status: enrichProgress.status === "done" ? "completed"
-                : enrichProgress.status === "cancelled" ? "cancelled"
-                : "running",
-              title: enrichProgress.status === "running"
-                ? t("prospects", "enrichmentInProgress")
-                : enrichProgress.status === "done"
-                  ? t("prospects", "enrichmentComplete")
-                  : t("prospects", "enrichmentStopped"),
-              stepLabel: enrichProgress.currentProspect
-                ? `${t("prospects", "enrich")} : ${enrichProgress.currentProspect}`
-                : "",
-              processed: enrichProcessed,
-              total: enrichProgress.target,
-              startedAt: enrichProgress.startedAt,
-              currentStep: enrichProcessed + 1,
-              totalSteps: enrichProgress.target,
-              stepUnit: "Prospect",
-              secondaryLabel: `${enrichProgress.enriched} ${enrichProgress.enriched !== 1 ? t("prospects", "enrichedPlural") : t("prospects", "enriched")}${enrichProgress.noData > 0 ? `, ${enrichProgress.noData} ${t("prospects", "noData")}` : ""}${enrichProgress.failed > 0 ? `, ${enrichProgress.failed} ${enrichProgress.failed !== 1 ? t("prospects", "failedPlural") : t("prospects", "failed")}` : ""}`,
-            }}
-            onStop={stopEnrichment}
-            onDismiss={dismissEnrich}
-          />
-        );
-      })()}
 
       {/* Cleanup progress bar */}
       {cleanupProgress && cleanupProgress.status !== "idle" && (
