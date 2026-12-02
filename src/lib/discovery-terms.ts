@@ -42,12 +42,24 @@ const TRADES: Array<{ signals: string[]; categories: string[]; unless?: string[]
   { signals: ["serrur", "locksmith"], categories: ["Serrurier", "Locksmith"] },
 ];
 
+/**
+ * Le signal commence un mot du mot-clé : « toit » trouve « toit plat » et « toiture », mais pas « entretoit »
+ * (isolation d'entretoit → aurait ajouté « Entrepreneur en toiture » à une campagne d'isolation), ni « menage »
+ * dans « déménagement ».
+ */
+function startsWord(keyword: string, signal: string): boolean {
+  for (let i = keyword.indexOf(signal); i !== -1; i = keyword.indexOf(signal, i + 1)) {
+    if (i === 0 || !/[a-z0-9]/.test(keyword[i - 1])) return true;
+  }
+  return false;
+}
+
 /** Catégories Google du dictionnaire pour ces mots-clés (sans celles déjà tapées). */
 export function dictionaryCategories(keywords: string[]): string[] {
   const kws = keywords.map(fold);
   const out: string[] = [];
   for (const t of TRADES) {
-    const hit = kws.some((k) => t.signals.some((s) => k.includes(s)) && !(t.unless ?? []).some((u) => k.includes(u)));
+    const hit = kws.some((k) => t.signals.some((s) => startsWord(k, s)) && !(t.unless ?? []).some((u) => k.includes(u)));
     if (!hit) continue;
     for (const c of t.categories) if (!out.some((o) => fold(o) === fold(c))) out.push(c);
   }

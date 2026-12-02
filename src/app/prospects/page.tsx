@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef, memo, useMemo, useTransition, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState, useCallback, useRef, memo, useMemo, useTransition, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { ArrowUpDown, ArrowDown, ArrowUp } from "lucide-react";
 import { DiscoveryRejections } from "@/components/DiscoveryRejections";
@@ -629,9 +629,20 @@ export default function ProspectsPage() {
     if (data.dailyDiscoveryLimit !== undefined) setDailyDiscoveryLimit(data.dailyDiscoveryLimit);
   }, []);
 
+  // Filtres AFFICHÉS en ce moment (campagne choisie comprise), lus par fetchProspects au moment de l'appel.
+  // Pourquoi : fetchProspects est aussi appelée par des minuteries et des boucles longues (progression de la
+  // découverte, nettoyage, fin d'enrichissement) qui gardent une vieille version de la page. Si elle prenait
+  // ses filtres dans son closure, ces appels rechargeaient les filtres du moment où ils avaient commencé :
+  // campagne « Isolation » choisie, mais liste « Toutes les campagnes » remise à chaque nouveau prospect trouvé.
+  // fetchProspects ne dépend donc d'aucun filtre (identité stable) et n'affiche jamais une liste dont
+  // les filtres ne sont plus ceux de l'écran.
+  const listKey = buildListParams();
+  const listKeyRef = useRef(listKey);
+  useLayoutEffect(() => { listKeyRef.current = listKey; }, [listKey]);
+
   const fetchProspects = useCallback(async () => {
     if (!campaignChosenRef.current) return; // la campagne n'est pas encore choisie
-    const key = buildListParams();
+    const key = listKeyRef.current;
     const cached = listCache.current.get(key);
     if (cached) {
       applyListData(cached); // affichage immédiat, la version fraîche suit
@@ -655,6 +666,7 @@ export default function ProspectsPage() {
       const data: ProspectsResponse = await res.json();
       listCache.current.set(key, data);
       if (listAbort.current !== controller) return; // une liste plus récente a été demandée
+      if (listKeyRef.current !== key) return; // filtres changés entre-temps : cette liste n'est plus celle de l'écran
       applyListData(data);
       hasLoadedOnce.current = true;
     } catch (error) {
@@ -667,7 +679,7 @@ export default function ProspectsPage() {
         setRefreshing(false);
       }
     }
-  }, [buildListParams, applyListData]);
+  }, [applyListData]);
 
   // Précharge en arrière-plan la liste de chaque campagne (avec les autres filtres actuels),
   // pour que changer de campagne dans le filtre soit instantané. Une à la fois.
@@ -685,9 +697,10 @@ export default function ProspectsPage() {
     }
   }, [buildListParams]);
 
+  // Recharge à chaque changement de filtres (listKey) ; listKeyRef est déjà à jour (useLayoutEffect passe avant)
   useEffect(() => {
     if (campaignChosen) fetchProspects();
-  }, [fetchProspects, campaignChosen]);
+  }, [listKey, fetchProspects, campaignChosen]);
 
   function chooseCampaign(value: string) {
     try { localStorage.setItem(LAST_CAMPAIGN_KEY, value); } catch { /* navigation privée */ }
