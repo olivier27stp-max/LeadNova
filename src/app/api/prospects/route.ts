@@ -937,11 +937,31 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Missing ids parameter" }, { status: 400 });
     }
 
-    // Soft-delete: archive prospects instead of hard-deleting
-    await prisma.campaignContact.deleteMany({ where: { prospectId: { in: ids } } });
+    // Soft-delete: archive prospects instead of hard-deleting.
+    // Seulement ceux de l'espace actif, et toujours journalisé : sans trace, une campagne vidée par
+    // « Supprimer » ne s'explique pas après coup (Isolation bby, 2 déc. 2026).
+    const workspaceId = await getWorkspaceId();
+    const owned = await prisma.prospect.findMany({
+      where: { id: { in: ids }, workspaceId: workspaceId ?? null, archivedAt: null },
+      select: { id: true, companyName: true, city: true, campaignContacts: { select: { campaign: { select: { number: true, name: true } } } } },
+    });
+    const ownedIds = owned.map((p) => p.id);
+    if (ownedIds.length === 0) return NextResponse.json({ deleted: 0 });
+
+    await prisma.campaignContact.deleteMany({ where: { prospectId: { in: ownedIds } } });
     const result = await prisma.prospect.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ownedIds } },
       data: { archivedAt: new Date() },
+    });
+
+    const campaignNames = [...new Set(owned.flatMap((p) => p.campaignContacts.map((cc) => `#${cc.campaign.number} ${cc.campaign.name}`)))];
+    await logActivity({
+      workspaceId: workspaceId ?? undefined,
+      action: "prospects_deleted",
+      type: "warning",
+      title: "Prospects supprimés",
+      details: `${result.count} prospect(s) supprimé(s) (archivés)` + (campaignNames.length ? ` — retirés de ${campaignNames.join(", ")}` : ""),
+      metadata: { archived: result.count, prospects: owned.slice(0, 200).map((p) => ({ id: p.id, companyName: p.companyName, city: p.city })), campaigns: campaignNames },
     });
 
     return NextResponse.json({ deleted: result.count });
