@@ -2315,7 +2315,12 @@ export default function ProspectsPage() {
             </div>
           </div>
           <button
-            onClick={() => setShowDiscoverConfirm(true)}
+            onClick={() => {
+              // La découverte remplit la campagne affichée : sinon « Aucune campagne » par défaut et la
+              // campagne qu'on regarde reste vide (Isolation bby, 2 déc. 2026). Modifiable dans la fenêtre.
+              if (campaignFilter && campaigns.some((c) => c.id === campaignFilter)) setDiscoverCampaignId(campaignFilter);
+              setShowDiscoverConfirm(true);
+            }}
             disabled={actionLoading === "discover"}
             className="bg-primary text-white px-3.5 py-1.5 rounded-md text-sm font-medium hover:bg-primary-hover disabled:opacity-50"
           >
@@ -2501,7 +2506,13 @@ export default function ProspectsPage() {
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-foreground-muted mt-1">{t("prospects", "addToCampaignDesc")}</p>
+                {discoverCampaignId ? (
+                  <p className="text-[11px] text-foreground-muted mt-1">{t("prospects", "addToCampaignDesc")}</p>
+                ) : (
+                  <p className="text-[11px] text-warning mt-1">
+                    Aucune campagne : les prospects trouvés ne seront ajoutés à aucune campagne (à faire ensuite à la main).
+                  </p>
+                )}
               </div>
 
               {/* Google Maps manual */}
