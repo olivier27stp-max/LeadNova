@@ -896,6 +896,9 @@ const CATEGORY_SYNONYMS: string[][] = [
   ["plumbing", "plumber", "plomb"],
   ["electrical", "electrician", "electric"],
   ["hvac", "heating", "cooling", "air condition", "climatisation", "chauffage", "thermopompe"],
+  // « Entrepreneur en calorifugeage » = catégorie Google des isolateurs (sans ce groupe : 269 isolateurs rejetés
+  // « sans rapport avec le Ciblage » en une journée, dont tous ceux de Drummondville)
+  ["isolation", "isolant", "insulation", "calorifug"],
   ["immobilier", "property", "real estate", "gestion", "locati", "rental", "apartment", "building management"],
 ];
 

@@ -31,7 +31,9 @@ const TRADES: Array<{ signals: string[]; categories: string[]; unless?: string[]
   { signals: ["renovation", "remodel"], categories: ["Entrepreneur en rénovation", "Remodeler"] },
   { signals: ["extermin", "parasite", "pest"], categories: ["Service d'extermination", "Pest control service"] },
   { signals: ["excavation", "excavat"], categories: ["Entrepreneur en excavation", "Excavating contractor"] },
-  { signals: ["isolation", "isolant", "insulation"], categories: ["Entrepreneur en isolation", "Insulation contractor"] },
+  // Google Maps en français classe les isolateurs « Entrepreneur en calorifugeage » (« Entrepreneur en isolation »
+  // n'existe pas : vu sur toutes les fiches réelles, déc. 2026)
+  { signals: ["isolation", "isolant", "insulation", "calorifug"], categories: ["Entrepreneur en calorifugeage", "Insulation contractor"] },
   { signals: ["macon", "brique", "mason"], categories: ["Maçon", "Mason"] },
   { signals: ["beton", "fondation", "concrete"], categories: ["Entrepreneur en béton", "Concrete contractor"] },
   { signals: ["piscine", "pool"], categories: ["Service d'entretien de piscines", "Pool cleaning service"] },

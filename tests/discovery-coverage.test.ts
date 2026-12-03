@@ -86,12 +86,52 @@ test("catégories : un signal doit commencer un mot (« entretoit » n'est pas d
     "uréthane giclé", "isolation thermique", "insulation contractor", "attic insulation", "spray foam", "blown-in insulation"];
   const cats = dictionaryCategories(ISOLATION);
   assert.ok(!cats.some((c) => /toiture|couvreur|roofing/i.test(c)), cats.join(", "));
-  assert.deepEqual((await expandSearchTerms("ws", ISOLATION, true)).added, [], "les 2 catégories d'isolation sont déjà tapées");
-  assert.deepEqual(dictionaryCategories(["isolation d'entretoit"]), ["Entrepreneur en isolation", "Insulation contractor"]);
+  // « insulation contractor » est tapé ; la vraie catégorie Google française (« Entrepreneur en calorifugeage ») est ajoutée
+  assert.deepEqual((await expandSearchTerms("ws", ISOLATION, true)).added, ["Entrepreneur en calorifugeage"]);
+  assert.deepEqual(dictionaryCategories(["isolation d'entretoit"]), ["Entrepreneur en calorifugeage", "Insulation contractor"]);
   assert.deepEqual(dictionaryCategories(["déménagement"]), ["Entreprise de déménagement", "Moving company"], "« menage » dans « déménagement » n'est pas du ménage");
   // Les débuts de mot marchent toujours (tiret, apostrophe, préfixe)
   assert.deepEqual(dictionaryCategories(["sous-toiture"]), ["Entrepreneur en toiture", "Couvreur", "Roofing contractor"]);
   assert.deepEqual(dictionaryCategories(["l'élagage"]), ["Service d'élagage", "Tree service"]);
+});
+
+test("isolation : « Entrepreneur en calorifugeage » (catégorie Google des isolateurs) est gardé, pas rejeté", async () => {
+  // Cas réel (2026-12-02, Drummondville) : Isolation PL, Isolation Drummond… rejetés « catégorie sans rapport avec le Ciblage »
+  const ISOLATION = ["isolation", "entrepreneur en isolation", "laine soufflée", "insulation contractor"];
+  const settings: TargetingSettings = { ...TARGETING, keywords: ISOLATION, blockedKeywords: ["magasin de laine"] };
+  const isolateur = (name: string, extra: Partial<Biz> = {}): Biz => ({
+    name, zone: "Drummondville", city: "Saint-Cyrille-de-Wendover", category: "Entrepreneur en calorifugeage",
+    subtypes: "Entrepreneur en calorifugeage, Service d'imperméabilisation", terms: ["isolation", "calorifugeage"],
+    phone: `819-555-${String(1000 + name.length).slice(-4)}`, reviews: 30, roofer: true, ...extra,
+  });
+  const world: Biz[] = [
+    isolateur("Isolation PL Inc."),
+    isolateur("Isolation Drummond", { phone: "819-555-2001" }),
+    isolateur("Gosselin Isolation Inc", { phone: "819-555-2002" }),
+    { name: "Les Laines Biscotte", zone: "Drummondville", city: "Drummondville", category: "Magasin de laine", terms: ["laine"], phone: "819-555-2003", reviews: 12, roofer: false },
+    { name: "Toitures Bernier", zone: "Drummondville", city: "Drummondville", category: "Entrepreneur en toiture", terms: ["isolation"], phone: "819-555-2004", reviews: 20, roofer: false },
+  ];
+  for (const k of Object.keys(db._tables)) delete db._tables[k];
+  const maps = installFakeMaps(world);
+  try {
+    const { terms, added } = await expandSearchTerms("ws", ISOLATION, true);
+    assert.deepEqual(added, ["Entrepreneur en calorifugeage"]);
+    const ctx: CityContext = { ...ctxFor(ECONOMIC_PLAN, terms), settings };
+    const search = await searchCity(ctx);
+    assert.match(fold(maps.calls[0]?.query ?? ""), /^entrepreneur en calorifugeage/, "la catégorie Google est cherchée en premier");
+    const out = await processCity(ctx, search, { dryRun: true });
+    const kept = new Set(out.kept.map((k) => k.name));
+    for (const n of ["Isolation PL Inc.", "Isolation Drummond", "Gosselin Isolation Inc"]) assert.ok(kept.has(n), `${n} gardé ; rejets : ${JSON.stringify(out.rejections.map((r) => [r.companyName, r.stage]))}`);
+    assert.ok(!kept.has("Les Laines Biscotte") && !kept.has("Toitures Bernier"), [...kept].join(", "));
+    // Sans catégories automatiques (mots-clés tapés seulement) : le filtre reconnaît quand même « calorifugeage »
+    for (const k of Object.keys(db._tables)) delete db._tables[k];
+    const manual: CityContext = { ...ctxFor(ECONOMIC_PLAN, ISOLATION), settings };
+    const out2 = await processCity(manual, await searchCity(manual), { dryRun: true });
+    const kept2 = new Set(out2.kept.map((k) => k.name));
+    for (const n of ["Isolation PL Inc.", "Isolation Drummond", "Gosselin Isolation Inc"]) assert.ok(kept2.has(n), `${n} gardé sans catégories auto ; rejets : ${JSON.stringify(out2.rejections.map((r) => [r.companyName, r.stage]))}`);
+  } finally {
+    maps.restore();
+  }
 });
 
 test("ville ciblée : Saint-Nicéphore → Drummondville, Chicoutimi → Saguenay ; une ville lointaine garde la sienne", () => {
