@@ -11,7 +11,7 @@ import { CALL_OUTCOMES } from "@/lib/call-options";
 import { Tabs } from "@/components/ui/tabs";
 import { CallsTable } from "@/components/calls/CallsTable";
 
-type Period = "7" | "30" | "all";
+type Period = "today" | "7" | "30" | "all";
 
 interface Bar { key: string; label: string; count: number }
 interface Row {
@@ -172,7 +172,9 @@ function CallStats() {
   const load = useCallback(async (p: Period) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/kpis/calls?period=${p}`);
+      const res = await fetch(`/api/kpis/calls?period=${p}`, {
+        headers: { "x-timezone": Intl.DateTimeFormat().resolvedOptions().timeZone },
+      });
       if (res.ok) setData(await res.json());
     } finally {
       setLoading(false);
@@ -189,7 +191,7 @@ function CallStats() {
         description="Tes résultats d'appels, ce qui bloque les ventes, et qui appeler maintenant."
         actions={
           <div className="flex rounded-md border border-border p-0.5">
-            {([["7", "7 jours"], ["30", "30 jours"], ["all", "Tout"]] as const).map(([v, label]) => (
+            {([["today", "Aujourd'hui"], ["7", "7 jours"], ["30", "30 jours"], ["all", "Tout"]] as const).map(([v, label]) => (
               <button
                 key={v}
                 onClick={() => setPeriod(v)}
@@ -226,7 +228,7 @@ function CallStats() {
 
           {k.calls === 0 ? (
             <div className="rounded-lg border border-dashed border-border p-8 text-center">
-              <p className="text-sm text-foreground">Aucun appel enregistré sur cette période.</p>
+              <p className="text-sm text-foreground">{period === "today" ? "Aucun appel enregistré aujourd'hui." : "Aucun appel enregistré sur cette période."}</p>
               <p className="text-xs text-foreground-muted mt-1">
                 Ouvre un prospect dans <Link href="/prospects" className="text-primary hover:underline">Prospects</Link> et remplis le « Journal d&apos;appel » : quelques clics par appel.
               </p>

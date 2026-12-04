@@ -7,6 +7,7 @@ import {
   CALL_OUTCOMES, CURRENT_TOOLS, OBJECTIONS, LOST_REASONS, CONNECTED_OUTCOMES,
 } from "@/lib/call-options";
 import { stageRank } from "@/lib/sales-stages";
+import { startOfDayInTz } from "@/lib/utils";
 
 
 const PROSPECT_SELECT = {
@@ -28,12 +29,17 @@ function countBy<T extends string>(labels: Record<T, string>, values: Array<stri
     .sort((a, b) => b.count - a.count);
 }
 
-// GET /api/kpis/calls?period=7|30|all — tableau de bord des appels
+// GET /api/kpis/calls?period=today|7|30|all — tableau de bord des appels
+// « today » = depuis minuit dans le fuseau du navigateur (en-tête x-timezone), pas celui du serveur (UTC).
 export async function GET(request: NextRequest) {
   try {
     const { workspaceId } = await requireWorkspaceContext();
     const period = request.nextUrl.searchParams.get("period") || "30";
-    const since = period === "all" ? null : new Date(Date.now() - Number(period === "7" ? 7 : 30) * 86_400_000);
+    const tz = request.headers.get("x-timezone") || "America/Montreal";
+    const since =
+      period === "all" ? null
+      : period === "today" ? startOfDayInTz(tz)
+      : new Date(Date.now() - Number(period === "7" ? 7 : 30) * 86_400_000);
 
     const calls = await prisma.callLog.findMany({
       where: { workspaceId, ...(since ? { createdAt: { gte: since } } : {}) },
@@ -91,10 +97,10 @@ export async function GET(request: NextRequest) {
     }
 
     // ── Listes d'action (indépendantes de la période) ──
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+    // Jusqu'à minuit ce soir chez l'utilisateur (le serveur est en UTC : setHours(23, 59) tombait à 18 h 59 au Québec)
+    const startOfTomorrow = startOfDayInTz(tz, -1);
     const callbacksRaw = await prisma.prospect.findMany({
-      where: { workspaceId, archivedAt: null, callbackAt: { lte: endOfToday } },
+      where: { workspaceId, archivedAt: null, callbackAt: { lt: startOfTomorrow } },
       select: PROSPECT_SELECT,
       orderBy: { callbackAt: "asc" },
       take: 30,
