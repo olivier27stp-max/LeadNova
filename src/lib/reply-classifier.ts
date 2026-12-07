@@ -95,6 +95,9 @@ export async function classifyReply(
   return { classification, cleaned };
 }
 
+/** Réponses écrites par une personne (les autres : absence du bureau, rebond) */
+const HUMAN_REPLY_CATEGORIES = new Set(["positive", "neutral", "negative", "unsubscribe"]);
+
 /** Classe et enregistre la réponse sur l'activité et le prospect, puis met la notification Slack en file. Ne lance jamais d'erreur. */
 export async function recordReplyClassification(
   activityId: string,
@@ -115,6 +118,18 @@ export async function recordReplyClassification(
 
   const now = new Date();
   let campaignId: string | null = null;
+  // Absence du bureau (réponse automatique) : personne n'a lu le courriel → ce n'est pas une réponse.
+  // Le prospect garde « Contacté » et ses relances continuent.
+  const autoReply = result.category === "out_of_office";
+
+  // Une absence arrivée APRÈS une vraie réponse ne l'efface pas (et ne relance pas la séquence)
+  if (autoReply) {
+    try {
+      const prev = await prisma.emailActivity.findUnique({ where: { id: activityId }, select: { replySentiment: true } });
+      if (prev?.replySentiment && HUMAN_REPLY_CATEGORIES.has(prev.replySentiment)) return result;
+    } catch { /* on continue : classement normal */ }
+  }
+
   try {
     const activity = await prisma.emailActivity.update({
       where: { id: activityId },
@@ -126,6 +141,8 @@ export async function recordReplyClassification(
         replyMessageId: meta.messageId ?? null,
         // Un rebond n'est pas une réponse ; un désabonnement arrête les relances partout
         ...(result.category === "bounce" ? { bounce: true, replyReceived: false } : {}),
+        // Une absence n'arrête pas les relances (elles s'arrêtent sur replyReceived)
+        ...(autoReply ? { replyReceived: false } : {}),
         // « non merci » : liste noire (LCAP) mais ne compte pas dans le garde-fou des désabonnements (source « reply »)
         ...(result.category === "unsubscribe" ? { unsubscribed: true, unsubscribeSource: "reply" } : {}),
       },
@@ -142,6 +159,15 @@ export async function recordReplyClassification(
         where: { id: prospectId },
         data: { lastEngagedAt: now, lastReplySentiment: result.category },
       });
+    }
+    if (autoReply) {
+      // Le statut « Répondu » posé à la réception est retiré, sauf si le prospect a vraiment répondu à un autre courriel
+      const realReplies = await prisma.emailActivity.count({
+        where: { prospectId, replyReceived: true, id: { not: activityId } },
+      });
+      if (realReplies === 0) {
+        await prisma.prospect.updateMany({ where: { id: prospectId, status: "REPLIED" }, data: { status: "CONTACTED" } });
+      }
     }
   } catch (err) {
     console.error(`[reply-classifier] enregistrement de la réponse ${activityId} échoué:`, err);
