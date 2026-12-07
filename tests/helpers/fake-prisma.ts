@@ -1,7 +1,7 @@
 /**
  * Faux client Prisma en mémoire pour les tests d'intégration (aucune base de données).
  * Couvre seulement ce que le code des réponses et de Slack utilise : where simples (égalité, in, notIn, lt, not,
- * relation « prospect »), orderBy sur une clé, take, createMany (skipDuplicates), deleteMany, contraintes uniques
+ * relation « prospect », some/none sur les relations listes), orderBy sur une clé, take, createMany (skipDuplicates), deleteMany, contraintes uniques
  * (vraie erreur Prisma P2002, dont l'index partiel « un travail de découverte actif »), valeurs par défaut du schéma,
  * pannes simulées (_failures). $executeRaw ne fait rien.
  */
@@ -50,6 +50,7 @@ const ACTIVE_JOB = ["RUNNING", "CANCELLING", "FINALIZING"];
 const LIST_RELATIONS: Record<string, Record<string, [string, string]>> = {
   enrichmentJob: { items: ["enrichmentJobItem", "jobId"] },
   discoveryJob: { tasks: ["discoveryTask", "jobId"] },
+  prospect: { campaignContacts: ["campaignContact", "prospectId"], emailActivities: ["emailActivity", "prospectId"] },
 };
 const ONE_RELATIONS: Record<string, Record<string, [string, string]>> = {
   enrichmentJobItem: { job: ["enrichmentJob", "jobId"] },

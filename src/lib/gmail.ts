@@ -292,7 +292,7 @@ export async function pollGmailForUpdates(workspaceId: string): Promise<{ replie
     if (activity) {
       await prisma.emailActivity.update({
         where: { id: activity.id },
-        data: { bounce: true },
+        data: { bounce: true, bouncedAt: new Date() },
       });
       // Auto-blacklist bounced email to prevent future sends
       try {

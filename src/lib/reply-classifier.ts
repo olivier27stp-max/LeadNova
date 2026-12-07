@@ -113,10 +113,18 @@ export async function recordReplyClassification(
     ({ classification: result, cleaned } = await classifyReply(rawText, meta, ai));
   } catch (err) {
     console.error("[reply-classifier] classement échoué:", err);
+    // Réponse non classée : elle garde quand même sa date (tableau de bord, filtre de période)
+    try {
+      await prisma.emailActivity.updateMany({
+        where: { id: activityId, repliedAt: null },
+        data: { repliedAt: meta.receivedAt ?? new Date() },
+      });
+    } catch { /* ignore */ }
     return null;
   }
 
   const now = new Date();
+  const receivedAt = meta.receivedAt ?? now;
   let campaignId: string | null = null;
   // Absence du bureau (réponse automatique) : personne n'a lu le courriel → ce n'est pas une réponse.
   // Le prospect garde « Contacté » et ses relances continuent.
@@ -134,17 +142,17 @@ export async function recordReplyClassification(
     const activity = await prisma.emailActivity.update({
       where: { id: activityId },
       data: {
-        repliedAt: now,
+        repliedAt: receivedAt,
         replySentiment: result.category,
         replySnippet: result.reason || cleaned.slice(0, 300) || null,
         replyConfidence: result.confidence,
         replyMessageId: meta.messageId ?? null,
         // Un rebond n'est pas une réponse ; un désabonnement arrête les relances partout
-        ...(result.category === "bounce" ? { bounce: true, replyReceived: false } : {}),
+        ...(result.category === "bounce" ? { bounce: true, bouncedAt: receivedAt, replyReceived: false } : {}),
         // Une absence n'arrête pas les relances (elles s'arrêtent sur replyReceived)
         ...(autoReply ? { replyReceived: false } : {}),
         // « non merci » : liste noire (LCAP) mais ne compte pas dans le garde-fou des désabonnements (source « reply »)
-        ...(result.category === "unsubscribe" ? { unsubscribed: true, unsubscribeSource: "reply" } : {}),
+        ...(result.category === "unsubscribe" ? { unsubscribed: true, unsubscribeSource: "reply", unsubscribedAt: receivedAt } : {}),
       },
       select: { campaignId: true },
     });

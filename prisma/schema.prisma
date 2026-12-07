@@ -248,7 +248,9 @@ model EmailActivity {
   openedAt        DateTime?
   replyReceived   Boolean   @default(false)
   bounce          Boolean   @default(false)
+  bouncedAt       DateTime? // date du rebond (filtre de période du tableau de bord)
   unsubscribed    Boolean   @default(false)
+  unsubscribedAt  DateTime? // date du désabonnement (lien, « non merci » ou plainte)
   unsubscribeSource String?   // link (lien / List-Unsubscribe en un clic) | reply (« non merci ») | complaint
   isFollowUp      Boolean   @default(false)
   followUpIndex   Int       @default(0)
@@ -259,7 +261,7 @@ model EmailActivity {
   clickCount      Int       @default(0)
   firstClickedAt  DateTime?
   lastClickedAt   DateTime?
-  repliedAt       DateTime?
+  repliedAt       DateTime? // date de réception de la (dernière) réponse
   replySentiment  String?   // positive | neutral | negative | out_of_office | unsubscribe | bounce
   replySnippet    String?
   replyConfidence Float?    // confiance de la classification (0–1)
@@ -273,6 +275,9 @@ model EmailActivity {
   @@index([emailAccountId])
   @@index([sentAt])
   @@index([campaignId, sentAt])
+  @@index([repliedAt])
+  @@index([bouncedAt])
+  @@index([unsubscribedAt])
   @@index([gmailMessageId])
   @@index([messageId])
   @@index([isFollowUp])

@@ -31,3 +31,20 @@ export function stageRank(stage: string | null | undefined): number {
 export function isSalesStage(value: unknown): value is SalesStage {
   return typeof value === "string" && value in SALES_STAGES;
 }
+
+// Anciennes étiquettes (avant metadata { to }) → clé d'étape
+const LEGACY_STAGE_LABELS: Record<string, string> = {
+  "Démo prise": "DEMO_BOOKED", "Démo faite": "DEMO_DONE", "Essai gratuit": "TRIAL", "Vendu": "WON", "Perdu": "LOST",
+  ...Object.fromEntries(Object.entries(SALES_STAGES).map(([k, v]) => [v, k])),
+};
+
+/** Étape d'arrivée d'un changement d'étape daté (activity_logs « sales_stage ») */
+export function eventStage(log: { metadata: unknown; title: string }): string | null {
+  const meta = log.metadata as { to?: unknown } | null;
+  if (meta && typeof meta.to === "string") return meta.to || null;
+  const label = log.title.slice(log.title.lastIndexOf(" : ") + 3);
+  return LEGACY_STAGE_LABELS[label] ?? null;
+}
+
+/** Rendez-vous booké = « Setting call prévu » ou plus loin dans le pipeline */
+export const MEETING_BOOKED_RANK = stageRank("SETTING_BOOKED");

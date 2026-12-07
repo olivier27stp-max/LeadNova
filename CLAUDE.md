@@ -20,7 +20,7 @@ AI-powered B2B lead generation & outreach CRM. French UI. Single-tenant.
 ## Pages (4 pages)
 | Route | File |
 |---|---|
-| `/` | `src/app/page.tsx` — Dashboard stats |
+| `/` | `src/app/page.tsx` — Tableau de bord : filtres période (heure de Montréal) + campagnes dans l'URL, cartes avec définitions, stats par boîte d'envoi |
 | `/prospects` | `src/app/prospects/page.tsx` — Prospect list, discovery, enrichment |
 | `/campaigns` | `src/app/campaigns/page.tsx` — Campaign list + blacklist |
 | `/campaigns/[id]` | `src/app/campaigns/[id]/page.tsx` — Campaign editor (Message + Contacts tabs) |
@@ -65,6 +65,7 @@ src/lib/sales-stages.ts  — Étapes du pipeline (réponse positive → setting 
 src/lib/sales-pipeline.ts — setSalesStage / advanceSalesStage : seule façon de changer Prospect.salesStage (historique daté dans activity_logs « sales_stage », metadata { from, to })
 src/app/funnel/page.tsx  — Page « Pipeline » : tableau glisser-déposer (@dnd-kit), filtre par campagne (ou toutes), KPI (réponse, réponse positive, courriel → inscription, inscription → payant) + funnel par période (/api/pipeline)
 src/app/calls/page.tsx   — Page « Appels » : onglet « Tableau d'appels » (src/components/calls/CallsTable.tsx : choix de la campagne en entrant, colonnes Entreprise, Ville, Courriel, Numéro, Avis, Statut courriel, Appels [aucune réponse / une réponse → CallLog], Enregistrement [▶ dernier enregistrement prêt, src/components/calls/RecordingPlay.tsx], Info [Prospect.callInfo → Pipeline via src/lib/call-info.ts ; « Follow up » → relance dans N jours = Prospect.callbackAt (aussi « Rappels »), jours restants sur la ligne recalculés chaque jour, retirée quand le statut quitte Follow up], Détails [Prospect.callDetails] ; fiche d'appel large src/components/calls/CallPanel.tsx : appel + muet (touche M) + statut à gauche, même fiche que /prospects à droite) et onglet « Statistiques » (KPI, entonnoir, objections, calibrage, rappels, prospects chauds)
+src/lib/dashboard-stats.ts — Tableau de bord (/api/dashboard/stats) : compté sur des ÉVÉNEMENTS DATÉS (EmailActivity.sentAt/repliedAt/bouncedAt/unsubscribedAt, activity_logs « sales_stage »), jamais sur le statut actuel ; chaque événement compte dans la période où il a eu lieu. Réponses = humaines seulement (ni absence ni rebond), prospects distincts ; taux ÷ prospects contactés ; rendez-vous = « Setting call prévu » ou plus loin (même règle que /api/pipeline) ; prêts à envoyer = courriel trouvé + « valid », jamais contacté, hors liste noire. Taux null → « — ». Filtres et période : src/lib/dashboard-filters.ts (?period=today|7|30|90|all|custom&from&to&campaigns=id1,id2 ; défaut 30 jours)
 src/lib/activity.ts     — logActivity() helper
 src/lib/email-sender.ts — Nodemailer SMTP, toujours par une boîte d'envoi (rotation) ; jamais par le SMTP principal (sans boîte dispo → reporté au lendemain) ; Message-ID posé et stocké
 prisma/schema.prisma    — Full DB schema

@@ -72,7 +72,14 @@ Tracks every sent email.
 | sentAt | DateTime | default now() |
 | openedAt | DateTime? | |
 | replyReceived | Boolean | default false |
+| repliedAt | DateTime? | date de réception de la réponse (toujours remplie quand replyReceived) |
+| replySentiment | String? | positive, neutral, negative, out_of_office, unsubscribe, bounce |
 | bounce | Boolean | default false |
+| bouncedAt | DateTime? | date du rebond |
+| unsubscribed | Boolean | default false |
+| unsubscribedAt | DateTime? | date du désabonnement (lien, « non merci », plainte) |
+
+Le tableau de bord (src/lib/dashboard-stats.ts) compte sur ces dates (sentAt, repliedAt, bouncedAt, unsubscribedAt), jamais sur le statut du prospect.
 
 ---
 
