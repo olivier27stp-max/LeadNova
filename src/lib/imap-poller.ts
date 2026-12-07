@@ -335,7 +335,7 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
               seen.add(b.mid);
               if (!isNewComplaint || !send) continue;
               // Plus jamais de courriel à ce destinataire (et plus de relances)
-              await prisma.emailActivity.update({ where: { id: send.id }, data: { unsubscribed: true, unsubscribeSource: "complaint" } });
+              await prisma.emailActivity.update({ where: { id: send.id }, data: { unsubscribed: true, unsubscribeSource: "complaint", unsubscribedAt: b.date } });
               const cEmail = send.prospectEmail?.toLowerCase();
               if (cEmail) {
                 await prisma.blacklist.upsert({
@@ -357,7 +357,7 @@ export async function pollImapForUpdates(workspaceId: string, opts: PollOptions 
             });
             seen.add(b.mid);
             if (!isNew || !send || !info.hard) continue;
-            await prisma.emailActivity.update({ where: { id: send.id }, data: { bounce: true } });
+            await prisma.emailActivity.update({ where: { id: send.id }, data: { bounce: true, bouncedAt: b.date } });
             await prisma.prospect.updateMany({
               where: { id: send.prospectId, status: { notIn: ["REPLIED", "QUALIFIED"] } },
               data: { status: "BOUNCED", emailStatus: "invalid" },

@@ -3,7 +3,7 @@ import { prisma } from "@/lib/db";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
 import { engagementScore } from "@/lib/engagement-score";
 import { conversionChance } from "@/lib/conversion-score";
-import { PIPELINE_STAGES, SALES_STAGES, stageRank, setSalesStage, isSalesStage } from "@/lib/sales-pipeline";
+import { PIPELINE_STAGES, SALES_STAGES, stageRank, setSalesStage, isSalesStage, eventStage } from "@/lib/sales-pipeline";
 
 const CARD_SELECT = {
   id: true, companyName: true, ownerName: true, city: true, phone: true, email: true, emailGuessed: true,
@@ -14,19 +14,6 @@ const CARD_SELECT = {
   emailOpenCount: true, emailClickCount: true, siteVisitCount: true, lastCallOutcome: true, lastEngagedAt: true,
   callbackAt: true, lastCallAt: true, updatedAt: true,
 } as const;
-
-// Anciennes étiquettes (avant metadata { to }) → clé d'étape
-const LEGACY_LABELS: Record<string, string> = {
-  "Démo prise": "DEMO_BOOKED", "Démo faite": "DEMO_DONE", "Essai gratuit": "TRIAL", "Vendu": "WON", "Perdu": "LOST",
-  ...Object.fromEntries(Object.entries(SALES_STAGES).map(([k, v]) => [v, k])),
-};
-
-function eventStage(log: { metadata: unknown; title: string }): string | null {
-  const meta = log.metadata as { to?: unknown } | null;
-  if (meta && typeof meta.to === "string") return meta.to || null;
-  const label = log.title.slice(log.title.lastIndexOf(" : ") + 3);
-  return LEGACY_LABELS[label] ?? null;
-}
 
 // Ancien funnel à colonnes libres (funnel_stages) → étape du pipeline, une seule fois par prospect
 const OLD_FUNNEL_MAP: Record<string, string> = {

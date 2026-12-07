@@ -451,7 +451,7 @@ export async function sendEmail(
       // Adresse refusée définitivement par le serveur : vrai rebond
       await prisma.emailActivity.update({
         where: { id: activity.id },
-        data: { bounce: true },
+        data: { bounce: true, bouncedAt: new Date() },
       });
     } else {
       // Erreur d'envoi passagère (mot de passe SMTP, délai, 421…) : aucun courriel n'est parti.

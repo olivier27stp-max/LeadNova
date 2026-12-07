@@ -32,3 +32,29 @@ export function quebecWarmupDay(startedAt: Date | string | null | undefined, now
   const diff = Math.round((toDay(now) - toDay(new Date(startedAt))) / 86_400_000);
   return Math.max(diff, 0) + 1;
 }
+
+/** Décalage (ms) de l'heure du Québec par rapport à UTC à cet instant (négatif : -4 h ou -5 h). */
+function quebecOffsetMs(at: Date): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: QUEBEC_TZ, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(at);
+  const get = (t: string) => parseInt(parts.find((p) => p.type === t)?.value || "0", 10);
+  const wall = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  return wall - (at.getTime() - at.getMilliseconds());
+}
+
+/** Instant de minuit (heure du Québec) au jour donné (YYYY-MM-DD), heure d'été comprise. */
+export function quebecMidnight(day: string): Date {
+  const [y, m, d] = day.split("-").map(Number);
+  const guess = Date.UTC(y, m - 1, d);
+  // Deux passes : le décalage peut changer entre minuit UTC et minuit au Québec (passage à l'heure d'été)
+  const first = guess - quebecOffsetMs(new Date(guess));
+  return new Date(guess - quebecOffsetMs(new Date(first)));
+}
+
+/** Jour (YYYY-MM-DD) décalé de n jours de calendrier. */
+export function shiftDateString(day: string, n: number): string {
+  const [y, m, d] = day.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}

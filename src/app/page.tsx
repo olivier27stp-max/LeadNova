@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { motion } from "motion/react";
 import {
   Users,
@@ -9,10 +10,15 @@ import {
   Target,
   Sparkles,
   Zap,
-  Phone,
+  Send,
+  MailWarning,
+  MailCheck,
+  ThumbsUp,
+  CalendarCheck,
   XCircle,
   Inbox,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { StatCard } from "@/components/ui/stat-card";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -20,33 +26,23 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/ui/page-header";
 import { useTranslation } from "@/components/LanguageProvider";
+import { DashboardFiltersBar } from "@/components/dashboard/DashboardFilters";
+import { MailboxStatsTable } from "@/components/dashboard/MailboxStatsTable";
+import {
+  type DashboardFilters,
+  dashboardFiltersToParams,
+  formatRate,
+  formatRatio,
+  parseDashboardFilters,
+} from "@/lib/dashboard-filters";
+import { QUEBEC_TZ } from "@/lib/quebec-time";
+import type { DashboardStats as ServerStats } from "@/lib/dashboard-stats";
 
-interface DashboardStats {
-  totalProspects: number;
-  prospectsByStatus: Record<string, number>;
-  emailsSentToday: number;
-  totalEmailsSent: number;
-  totalReplies: number;
-  replyRate: string;
-  bounceRate: string;
-  qualifiedLeads: number;
-  recentProspects: Array<{
-    id: string;
-    companyName: string;
-    city: string;
-    status: string;
-    leadScore: number;
-    dateDiscovered: string;
-  }>;
-  recentEmails: Array<{
-    id: string;
-    emailSubject: string;
-    sentAt: string;
-    replyReceived: boolean;
-    bounce: boolean;
-    prospect: { companyName: string };
-  }>;
-}
+/** Réponse JSON de /api/dashboard/stats (dates sérialisées en texte) */
+type DashboardStats = Omit<ServerStats, "recentProspects" | "recentEmails"> & {
+  recentProspects: Array<Omit<ServerStats["recentProspects"][number], "dateDiscovered"> & { dateDiscovered: string }>;
+  recentEmails: Array<Omit<ServerStats["recentEmails"][number], "sentAt"> & { sentAt: string }>;
+};
 
 const STATUS_VARIANT: Record<
   string,
@@ -60,22 +56,16 @@ const STATUS_VARIANT: Record<
   NOT_INTERESTED: "default",
 };
 
-const PIPELINE_STEPS = [
-  { key: "NEW", labelKey: "newProspects" as const, icon: Sparkles },
-  { key: "ENRICHED", labelKey: "enrichedProspects" as const, icon: Zap },
-  { key: "CONTACTED", labelKey: "contactedProspects" as const, icon: Phone },
-  { key: "REPLIED", labelKey: "repliedProspects" as const, icon: MessageSquare },
-  { key: "NOT_INTERESTED", labelKey: "notInterested" as const, icon: XCircle },
-];
-
-function DashboardSkeleton() {
+function DashboardSkeleton({ withHeader = true }: { withHeader?: boolean }) {
   return (
     <div>
-      <div className="mb-6">
-        <Skeleton className="h-6 w-40" />
-      </div>
+      {withHeader && (
+        <div className="mb-6">
+          <Skeleton className="h-6 w-40" />
+        </div>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
-        {Array.from({ length: 4 }).map((_, i) => (
+        {Array.from({ length: 8 }).map((_, i) => (
           <div key={i} className="rounded-lg border border-border bg-card p-4">
             <Skeleton className="h-3 w-24 mb-3" />
             <Skeleton className="h-7 w-16 mb-2" />
@@ -83,8 +73,8 @@ function DashboardSkeleton() {
           </div>
         ))}
       </div>
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6">
-        {Array.from({ length: 5 }).map((_, i) => (
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-6">
+        {Array.from({ length: 3 }).map((_, i) => (
           <div key={i} className="rounded-lg border border-border bg-card p-4">
             <Skeleton className="h-3 w-16 mb-3" />
             <Skeleton className="h-7 w-10" />
@@ -111,96 +101,209 @@ function DashboardSkeleton() {
   );
 }
 
-export default function Dashboard() {
+export default function DashboardPage() {
+  // useSearchParams (filtres dans l'URL) demande une frontière Suspense
+  return (
+    <Suspense fallback={<DashboardSkeleton />}>
+      <Dashboard />
+    </Suspense>
+  );
+}
+
+function SectionTitle({ children }: { children: React.ReactNode }) {
+  return <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-foreground-muted">{children}</h2>;
+}
+
+function Dashboard() {
   const { t, locale } = useTranslation();
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [loading, setLoading] = useState(true);
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const query = searchParams.toString();
+  // Filtres = URL (partage et rafraîchissement sans les perdre) ; défaut : 30 jours, toutes les campagnes
+  const filters = useMemo(() => parseDashboardFilters(new URLSearchParams(query)), [query]);
+  const key = useMemo(() => dashboardFiltersToParams(filters).toString(), [filters]);
+  // Dernière réponse reçue et les filtres qu'elle concerne : « en chargement » tant qu'elle ne correspond pas à l'écran
+  const [result, setResult] = useState<{ key: string; stats: DashboardStats | null; failed: boolean } | null>(null);
+  const [lastStats, setLastStats] = useState<DashboardStats | null>(null);
+  const loading = result?.key !== key;
+  const failed = !loading && !!result?.failed;
+  const stats = loading ? lastStats : result?.stats ?? null;
 
   useEffect(() => {
-    fetch("/api/dashboard/stats", { headers: { "x-timezone": Intl.DateTimeFormat().resolvedOptions().timeZone } })
+    const ctrl = new AbortController();
+    fetch(`/api/dashboard/stats${key ? `?${key}` : ""}`, { signal: ctrl.signal })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
-      .then((data) => {
-        if (!data.error) setStats(data);
+      .then((data: DashboardStats) => {
+        setResult({ key, stats: data, failed: false });
+        setLastStats(data);
       })
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  }, []);
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        console.error(err);
+        setResult({ key, stats: null, failed: true });
+      });
+    return () => ctrl.abort();
+  }, [key]);
 
-  if (loading) return <DashboardSkeleton />;
+  const setFilters = useCallback(
+    (next: DashboardFilters) => {
+      const p = dashboardFiltersToParams(next).toString();
+      router.replace(p ? `/?${p}` : "/", { scroll: false });
+    },
+    [router]
+  );
+
+  const intl = locale === "en" ? "en-CA" : "fr-CA";
+  const num = (n: number) => n.toLocaleString(intl);
+  const periodText = useMemo(() => {
+    if (!stats) return undefined;
+    const fmt = new Intl.DateTimeFormat(intl, { timeZone: QUEBEC_TZ, day: "numeric", month: "short", year: "numeric" });
+    const { since, until } = stats.range;
+    if (!since) return t("dashboard", "sinceStart");
+    // until = minuit (Montréal) le lendemain du dernier jour : on recule d'une heure pour afficher le dernier jour
+    const last = until ? new Date(new Date(until).getTime() - 3_600_000) : new Date();
+    const a = fmt.format(new Date(since));
+    const b = fmt.format(last);
+    return `${a === b ? a : `${a} – ${b}`} · ${t("dashboard", "montrealTime")}`;
+  }, [stats, intl, t]);
+
+  const header = (
+    <PageHeader
+      title={t("dashboard", "title")}
+      description={periodText}
+      className="flex-wrap gap-3"
+      actions={<DashboardFiltersBar filters={filters} campaigns={stats?.campaigns ?? []} onChange={setFilters} />}
+    />
+  );
 
   if (!stats) {
     return (
-      <EmptyState
-        icon={<Inbox />}
-        title={t("dashboard", "cannotLoadStats")}
-        description={t("dashboard", "checkDbConnection")}
-      />
+      <div>
+        {header}
+        {!failed ? (
+          <DashboardSkeleton withHeader={false} />
+        ) : (
+          <EmptyState
+            icon={<Inbox />}
+            title={t("dashboard", "cannotLoadStats")}
+            description={t("dashboard", "checkDbConnection")}
+          />
+        )}
+      </div>
     );
   }
 
+  const m = stats.metrics;
+  const icon = "bg-background-muted text-foreground-muted";
+
   return (
-    <div>
-      <PageHeader title={t("dashboard", "title")} />
+    <div className={cn("transition-opacity", loading && "opacity-60")}>
+      {header}
 
-      {/* ── Primary Metrics ── */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0 }}>
+      {/* ── Campagnes de courriels ── */}
+      <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="mb-6">
+        <SectionTitle>{t("dashboard", "sectionCampaigns")}</SectionTitle>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <StatCard
-            label={t("dashboard", "totalProspects")}
-            value={stats.totalProspects}
+            label={t("dashboard", "emailsSent")}
+            info={t("dashboard", "emailsSentInfo")}
+            value={num(m.emailsSent)}
+            icon={<Send className="size-3.5" />}
+            iconColor={icon}
+          />
+          <StatCard
+            label={t("dashboard", "prospectsContacted")}
+            info={t("dashboard", "prospectsContactedInfo")}
+            value={num(m.prospectsContacted)}
             icon={<Users className="size-3.5" />}
-            iconColor="bg-background-muted text-foreground-muted"
+            iconColor={icon}
           />
-        </motion.div>
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05 }}>
           <StatCard
-            label={t("dashboard", "emailsSentToday")}
-            value={stats.emailsSentToday}
-            subtitle={`${stats.totalEmailsSent} ${t("dashboard", "totalSent")}`}
-            icon={<Mail className="size-3.5" />}
-            iconColor="bg-background-muted text-foreground-muted"
+            label={t("dashboard", "bounceRate")}
+            info={t("dashboard", "bounceRateInfo")}
+            value={formatRate(m.bounceRate, locale)}
+            subtitle={`${num(m.bounces)} ${t("dashboard", "bounces")}`}
+            tone={m.bounceAlert ? "danger" : "default"}
+            icon={<MailWarning className="size-3.5" />}
+            iconColor={m.bounceAlert ? "bg-danger/10 text-danger" : icon}
           />
-        </motion.div>
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}>
           <StatCard
-            label={t("dashboard", "replyRate")}
-            value={stats.replyRate}
-            subtitle={`${stats.totalReplies} ${t("dashboard", "replies")}`}
+            label={t("dashboard", "replies")}
+            info={t("dashboard", "repliesInfo")}
+            value={num(m.replies)}
+            subtitle={`${t("dashboard", "replyRate")} : ${formatRate(m.replyRate, locale)}`}
             icon={<MessageSquare className="size-3.5" />}
-            iconColor="bg-background-muted text-foreground-muted"
+            iconColor={icon}
           />
-        </motion.div>
-        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
           <StatCard
-            label={t("dashboard", "qualifiedLeads")}
-            value={stats.qualifiedLeads}
-            icon={<Target className="size-3.5" />}
-            iconColor="bg-background-muted text-foreground-muted"
+            label={t("dashboard", "positiveReplies")}
+            info={t("dashboard", "positiveRepliesInfo")}
+            value={num(m.positiveReplies)}
+            subtitle={`${t("dashboard", "positiveRate")} : ${formatRate(m.positiveRate, locale)}`}
+            icon={<ThumbsUp className="size-3.5" />}
+            iconColor={icon}
           />
-        </motion.div>
-      </div>
+          <StatCard
+            label={t("dashboard", "notInterested")}
+            info={t("dashboard", "notInterestedInfo")}
+            value={num(m.notInterested)}
+            subtitle={m.linkUnsubscribes > 0 ? `+ ${num(m.linkUnsubscribes)} ${t("dashboard", "linkUnsubscribes")}` : undefined}
+            icon={<XCircle className="size-3.5" />}
+            iconColor={icon}
+          />
+          <StatCard
+            label={t("dashboard", "meetingsBooked")}
+            info={t("dashboard", "meetingsBookedInfo")}
+            value={num(m.meetingsBooked)}
+            icon={<CalendarCheck className="size-3.5" />}
+            iconColor={icon}
+          />
+          <StatCard
+            label={t("dashboard", "emailsPerMeeting")}
+            info={t("dashboard", "emailsPerMeetingInfo")}
+            value={formatRatio(m.emailsPerMeeting, locale)}
+            icon={<Target className="size-3.5" />}
+            iconColor={icon}
+          />
+        </div>
+      </motion.section>
 
-      {/* ── Pipeline ── */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6">
-        {PIPELINE_STEPS.map((step, i) => (
-          <motion.div
-            key={step.key}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.2 + i * 0.03 }}
-          >
-            <StatCard
-              label={t("dashboard", step.labelKey)}
-              value={stats.prospectsByStatus[step.key] || 0}
-              icon={<step.icon className="size-3.5" />}
-              iconColor="bg-background-muted text-foreground-muted"
-            />
-          </motion.div>
-        ))}
-      </div>
+      {/* ── Prospection ── */}
+      <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.05 }} className="mb-6">
+        <SectionTitle>{t("dashboard", "sectionProspecting")}</SectionTitle>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <StatCard
+            label={t("dashboard", "newProspects")}
+            info={t("dashboard", "newProspectsInfo")}
+            value={num(m.newProspects)}
+            icon={<Sparkles className="size-3.5" />}
+            iconColor={icon}
+          />
+          <StatCard
+            label={t("dashboard", "enrichedProspects")}
+            info={t("dashboard", "enrichedProspectsInfo")}
+            value={num(m.enrichedProspects)}
+            icon={<Zap className="size-3.5" />}
+            iconColor={icon}
+          />
+          <StatCard
+            label={t("dashboard", "readyToSend")}
+            info={t("dashboard", "readyToSendInfo")}
+            value={num(m.readyToSend)}
+            subtitle={t("dashboard", "readyToSendSub")}
+            icon={<MailCheck className="size-3.5" />}
+            iconColor={icon}
+          />
+        </div>
+      </motion.section>
+
+      {/* ── Par boîte d'envoi ── */}
+      <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.1 }} className="mb-6">
+        <MailboxStatsTable rows={stats.mailboxes} />
+      </motion.div>
 
       {/* ── Recent Activity ── */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -299,9 +402,10 @@ export default function Dashboard() {
                       </div>
                       <div className="flex items-center gap-2 shrink-0 ml-4">
                         {e.bounce && <Badge variant="danger">{t("dashboard", "bounce")}</Badge>}
-                        {e.replyReceived && (
+                        {e.replied && (
                           <Badge variant="success">{t("dashboard", "replied")}</Badge>
                         )}
+                        {e.autoReply && !e.replied && <Badge>{t("dashboard", "autoReply")}</Badge>}
                         <span className="text-xs text-foreground-muted tabular-nums">
                           {new Date(e.sentAt).toLocaleDateString(locale === "en" ? "en-CA" : "fr-CA")}
                         </span>

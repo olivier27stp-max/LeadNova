@@ -42,7 +42,7 @@ export async function POST(request: NextRequest) {
           if (activity) {
             await prisma.emailActivity.update({
               where: { id: activity.id },
-              data: { bounce: true },
+              data: { bounce: true, bouncedAt: activity.bouncedAt ?? new Date() },
             });
             // Auto-blacklist bounced email to prevent future sends
             const wsId = activity.prospect.workspaceId;
@@ -74,7 +74,13 @@ export async function POST(request: NextRequest) {
           if (activity) {
             await prisma.emailActivity.update({
               where: { id: activity.id },
-              data: { bounce: true, unsubscribed: true, unsubscribeSource: "complaint" },
+              data: {
+                bounce: true,
+                bouncedAt: activity.bouncedAt ?? new Date(),
+                unsubscribed: true,
+                unsubscribeSource: "complaint",
+                unsubscribedAt: activity.unsubscribedAt ?? new Date(),
+              },
             });
           }
           // Add to blacklist — use prospect's workspace
