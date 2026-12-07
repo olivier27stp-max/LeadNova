@@ -5,6 +5,7 @@ import { sendEmail, canSendEmail, getRandomDelay, isUnverifiedGuess } from "@/li
 import { logActivity } from "@/lib/activity";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
 import { formProviderLabel } from "@/lib/form-detection";
+import { campaignFollowUpTemplates } from "@/lib/follow-up-templates";
 
 interface CompanySettings {
   name?: string;
@@ -41,28 +42,6 @@ function interpolate(
     .replace(/\{\{company_postal_code\}\}/g, company.postalCode || "")
     .replace(/\{\{company_country\}\}/g, company.country || "")
     .replace(/\{\{sender_name\}\}/g, company.name || "");
-}
-
-interface FollowUpTemplate { subject: string; body: string; }
-
-function buildFollowUpTemplates(campaign: {
-  followUps: unknown;
-  followUpSubject: string | null;
-  followUpBody: string | null;
-}): FollowUpTemplate[] {
-  const templates: FollowUpTemplate[] = [];
-  const raw = campaign.followUps as unknown;
-  if (Array.isArray(raw) && raw.length > 0) {
-    for (const fu of raw) {
-      const f = fu as { subject?: string; body?: string };
-      if (f.subject || f.body) templates.push({ subject: f.subject || "", body: f.body || "" });
-    }
-  }
-  // Fall back to legacy single follow-up fields
-  if (templates.length === 0 && campaign.followUpSubject && campaign.followUpBody) {
-    templates.push({ subject: campaign.followUpSubject, body: campaign.followUpBody });
-  }
-  return templates;
 }
 
 async function loadAutomationSettings(workspaceId: string) {
@@ -104,8 +83,8 @@ export async function GET(
       return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
     }
 
-    // Build follow-up templates: prefer followUps array, fall back to legacy fields
-    const followUpTemplates = buildFollowUpTemplates(campaign);
+    // Follow-ups complets de la campagne (sujet + corps) ; tous supprimés = aucune relance
+    const followUpTemplates = campaignFollowUpTemplates(campaign);
 
     const { followUpDelayDays, maxFollowUps, stopOnReply, followUpDelays, followUpIntervalDays } = await loadAutomationSettings(ctx.workspaceId);
     const effectiveMaxFollowUps = Math.min(maxFollowUps, followUpTemplates.length);
@@ -235,12 +214,12 @@ export async function POST(
       return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
     }
 
-    // Build follow-up templates: prefer followUps array, fall back to legacy fields
-    const followUpTemplates = buildFollowUpTemplates(campaign);
+    // Follow-ups complets de la campagne (sujet + corps) ; tous supprimés = aucune relance
+    const followUpTemplates = campaignFollowUpTemplates(campaign);
 
     if (followUpTemplates.length === 0) {
       return NextResponse.json(
-        { error: "Aucun template de follow-up configuré pour cette campagne" },
+        { error: "Aucun follow-up complet dans cette campagne (onglet Message) : aucune relance à envoyer" },
         { status: 400 }
       );
     }

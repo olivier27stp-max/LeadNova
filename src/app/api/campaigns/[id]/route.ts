@@ -4,6 +4,7 @@ import { postalAddressIssue } from "@/lib/compliance-server";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { logActivity } from "@/lib/activity";
 import { campaignDailyMax } from "@/lib/sending-ramp-server";
+import { followUpsUpdateData } from "@/lib/follow-up-templates";
 
 export async function GET(
   request: NextRequest,
@@ -96,7 +97,8 @@ export async function PATCH(
         ...(body.emailBodyNoForm !== undefined && { emailBodyNoForm: body.emailBodyNoForm }),
         ...(body.followUpSubject !== undefined && { followUpSubject: body.followUpSubject }),
         ...(body.followUpBody !== undefined && { followUpBody: body.followUpBody }),
-        ...(body.followUps !== undefined && { followUps: body.followUps }),
+        // Liste des follow-ups (vide = aucune relance) ; les anciens champs uniques suivent la liste
+        ...(body.followUps !== undefined && followUpsUpdateData(body.followUps)),
         ...(body.maxPerDay !== undefined && { maxPerDay: body.maxPerDay }),
         // Max par jour : null = automatique (somme des paliers des boîtes), sinon valeur manuelle ≥ 0
         ...(body.maxPerDayOverride !== undefined && {
