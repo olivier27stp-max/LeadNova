@@ -152,10 +152,14 @@ test("une réponse automatique d'absence n'est pas comptée comme une réponse",
   reset();
   send({ prospectId: "p1", replyReceived: true, repliedAt: TODAY, replySentiment: "out_of_office" });
   send({ prospectId: "p2" });
+  // Depuis #63 : une absence remet replyReceived à false (les relances continuent)
+  send({ prospectId: "p3", replyReceived: false, repliedAt: TODAY, replySentiment: "out_of_office" });
   const s = await stats();
+  assert.equal(s.recentEmails.find((e) => e.id === "a3")?.autoReply, true);
+  assert.equal(s.recentEmails.find((e) => e.id === "a3")?.replied, false);
   assert.equal(s.metrics.replies, 0);
   assert.equal(s.metrics.replyRate, 0);
-  assert.equal(s.metrics.prospectsContacted, 2);
+  assert.equal(s.metrics.prospectsContacted, 3);
   assert.equal(s.recentEmails.find((e) => e.id === "a1")?.replied, false);
   assert.equal(s.recentEmails.find((e) => e.id === "a1")?.autoReply, true);
 });

@@ -249,7 +249,8 @@ export async function getDashboardStats(workspaceId: string, filters: DashboardF
       emailSubject: e.emailSubject,
       sentAt: e.sentAt,
       replied: isHumanReply(e),
-      autoReply: e.replyReceived && e.replySentiment === "out_of_office",
+      // Absence du bureau : replyReceived peut être faux (elle n'arrête pas les relances), seul le classement compte
+      autoReply: e.replySentiment === "out_of_office",
       bounce: e.bounce,
       prospect: { companyName: e.prospect?.companyName ?? "" },
     })),
