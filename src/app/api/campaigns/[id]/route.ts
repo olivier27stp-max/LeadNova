@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { postalAddressIssue } from "@/lib/compliance-server";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { logActivity } from "@/lib/activity";
 import { campaignDailyMax } from "@/lib/sending-ramp-server";
@@ -78,12 +77,6 @@ export async function PATCH(
     });
     if (!existing) {
       return NextResponse.json({ error: "Campaign not found" }, { status: 404 });
-    }
-
-    // LCAP : pas d'activation sans adresse postale complète
-    if (body.status === "ACTIVE") {
-      const issue = await postalAddressIssue(ctx.workspaceId);
-      if (issue) return NextResponse.json({ error: issue, code: "POSTAL_ADDRESS_MISSING" }, { status: 400 });
     }
 
     const campaign = await prisma.campaign.update({

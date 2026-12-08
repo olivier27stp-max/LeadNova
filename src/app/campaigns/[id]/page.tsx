@@ -182,9 +182,9 @@ export default function CampaignDetailPage() {
     emailSignature: "",
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  // LCAP : sans adresse postale complète, aucun envoi ni activation
+  // Adresse postale incomplète : simple rappel, les courriels partent quand même (sans ligne d'adresse)
   const missingAddress = settingsLoaded ? missingPostalAddressFields(companySettings) : [];
-  const addressBlocked = missingAddress.length > 0;
+  const addressMissing = missingAddress.length > 0;
   const [editingLogo, setEditingLogo] = useState(false);
   const [logoUploading, setLogoUploading] = useState(false);
 
@@ -695,10 +695,6 @@ export default function CampaignDetailPage() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        if (err?.code === "POSTAL_ADDRESS_MISSING") {
-          showToast(err.error, "error");
-          return;
-        }
         throw new Error("Status update failed");
       }
       const updated = await res.json();
@@ -1251,13 +1247,12 @@ export default function CampaignDetailPage() {
         </div>
       )}
 
-      {/* LCAP : adresse postale manquante → envoi et activation bloqués */}
-      {addressBlocked && (
-        <div className="mb-4 rounded-lg px-4 py-3 text-sm flex items-center gap-3 bg-danger/10 border border-danger/30">
-          <AlertTriangle className="size-4 text-danger shrink-0" />
+      {/* Adresse postale manquante : rappel seulement, rien n'est bloqué */}
+      {addressMissing && (
+        <div className="mb-4 rounded-lg px-4 py-3 text-sm flex items-center gap-3 bg-warning-subtle border border-warning/20">
+          <AlertTriangle className="size-4 text-warning shrink-0" />
           <p className="text-foreground-secondary">
-            <span className="font-medium text-danger">Envoi bloqué (LCAP) : </span>
-            l&apos;adresse postale de l&apos;entreprise est incomplète (manque : {missingAddress.join(", ")}). Chaque courriel de campagne doit la contenir. Les courriels de test (bouton « Tester ») partent quand même.{" "}
+            Aucune adresse postale complète (manque : {missingAddress.join(", ")}) : les courriels partent sans ligne d&apos;adresse. La LCAP en demande une ; une case postale suffit.{" "}
             <a href="/settings" className="text-accent underline font-medium">Paramètres → Entreprise</a>
           </p>
         </div>
@@ -1349,8 +1344,6 @@ export default function CampaignDetailPage() {
           <Button
             variant={campaign.status === "ACTIVE" ? "secondary" : "success"}
             onClick={handleToggleStatus}
-            disabled={campaign.status !== "ACTIVE" && addressBlocked}
-            title={campaign.status !== "ACTIVE" && addressBlocked ? "Adresse postale manquante (LCAP)" : undefined}
           >
             {campaign.status === "ACTIVE" ? <Pause /> : <Play />}
             {campaign.status === "ACTIVE" ? t("campaignDetail", "putOnPause") : t("campaigns", "activate")}
@@ -1359,7 +1352,7 @@ export default function CampaignDetailPage() {
           <div ref={sendDropdownRef} className="relative flex">
             <Button
               variant="primary"
-              disabled={sending || selectedCount === 0 || addressBlocked}
+              disabled={sending || selectedCount === 0}
               onClick={() => setShowSendConfirm(true)}
               title={selectedCount === 0 ? t("campaignDetail", "selectContactsFirst") : undefined}
               className="rounded-r-none border-r border-primary-dark/30"
@@ -1369,7 +1362,7 @@ export default function CampaignDetailPage() {
             </Button>
             <Button
               variant="primary"
-              disabled={sending || selectedCount === 0 || addressBlocked}
+              disabled={sending || selectedCount === 0}
               onClick={() => setShowSendDropdown((v) => !v)}
               className="rounded-l-none px-2"
               title={t("campaignDetail", "moreSendOptions")}

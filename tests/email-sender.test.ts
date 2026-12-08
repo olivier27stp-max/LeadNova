@@ -1,5 +1,5 @@
 /**
- * Envoi : jamais par le SMTP principal, Message-ID enregistré, Reply-To = boîte d'envoi, garde LCAP.
+ * Envoi : jamais par le SMTP principal, Message-ID enregistré, Reply-To = boîte d'envoi, adresse postale facultative.
  * Run with: npx tsx tests/email-sender.test.ts
  */
 import assert from "node:assert/strict";
@@ -85,12 +85,16 @@ test("boîtes à leur limite du jour : canSendEmail refuse, sendEmail reporte sa
   assert.equal(transports.length, 0);
 });
 
-test("adresse postale incomplète : refusé (LCAP), rien n'est envoyé", async () => {
-  seed({ company: { address: "123 rue Principale", city: "Montréal" } });
-  const r = await sendEmail("p1", "Lume", "Bonjour", "c1");
-  assert.equal(r.success, false);
-  assert.match(String(r.error), /LCAP.*province.*code postal/);
-  assert.equal(sent.length, 0);
+test("adresse postale incomplète ou vide : le courriel part quand même, sans ligne d'adresse", async () => {
+  const companies: Record<string, string>[] = [{ address: "123 rue Principale", city: "Montréal" }, { address: "", city: "", province: "", postalCode: "" }];
+  for (const company of companies) {
+    seed({ company });
+    const r = await sendEmail("p1", "Lume", "Bonjour", "c1");
+    assert.deepEqual(r, { success: true });
+    assert.equal(sent.length, 1);
+    const footer = String(sent[0].text) + String(sent[0].html);
+    assert.doesNotMatch(footer, /123 rue Principale|Canada|undefined/, "aucune adresse partielle ni trou dans le pied");
+  }
 });
 
 test("aucun logo défini : le courriel part sans pièce jointe ni image de logo", async () => {
@@ -101,4 +105,4 @@ test("aucun logo défini : le courriel part sans pièce jointe ni image de logo"
   assert.ok(!String(sent[0].html).includes("cid:company-logo"));
 });
 
-run("Envoi : boîtes d'envoi, Message-ID, LCAP");
+run("Envoi : boîtes d'envoi, Message-ID, adresse postale facultative");

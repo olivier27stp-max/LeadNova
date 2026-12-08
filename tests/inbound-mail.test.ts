@@ -15,7 +15,7 @@ import {
   parseMessageIdList,
   type SendRef,
 } from "../src/lib/inbound-mail";
-import { missingPostalAddressFields, postalAddressError } from "../src/lib/compliance";
+import { missingPostalAddressFields } from "../src/lib/compliance";
 
 const d = (s: string) => new Date(s);
 const SENDS: SendRef[] = [
@@ -140,7 +140,6 @@ test("isBounceMessage : expéditeur, sujet ou multipart/report", () => {
 test("adresse postale : champs manquants nommés en français", () => {
   assert.deepEqual(missingPostalAddressFields({ address: "123 rue Principale", city: "Montréal", province: "QC", postalCode: "H2X 1Y4" }), []);
   assert.deepEqual(missingPostalAddressFields({ address: " ", city: "Montréal" }), ["adresse", "province", "code postal"]);
-  assert.match(postalAddressError(["code postal"]), /LCAP.*code postal.*Paramètres → Entreprise/);
 });
 
 run("Courriels entrants : rattachement, rebonds, LCAP");

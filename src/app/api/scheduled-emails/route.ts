@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getWorkspaceContext } from "@/lib/workspace";
-import { postalAddressIssue } from "@/lib/compliance-server";
 import { campaignFollowUpTemplates } from "@/lib/follow-up-templates";
 
 // GET /api/scheduled-emails?campaignId=xxx
@@ -76,12 +75,6 @@ export async function POST(request: NextRequest) {
   }
   if (!campaignId && !prospectId) {
     return NextResponse.json({ error: "campaignId ou prospectId requis" }, { status: 400 });
-  }
-
-  // LCAP : pas de planification sans adresse postale complète
-  const addressIssue = await postalAddressIssue(workspaceId);
-  if (addressIssue) {
-    return NextResponse.json({ error: addressIssue, code: "POSTAL_ADDRESS_MISSING" }, { status: 400 });
   }
 
   const scheduled = new Date(scheduledFor);
