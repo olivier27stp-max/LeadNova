@@ -509,7 +509,10 @@ export function getRandomDelay(): number {
 /**
  * Bouton « Tester » d'une campagne : envoyé EXACTEMENT comme un courriel de campagne — même boîte
  * d'envoi (rotation normale), From, Reply-To, Message-ID, en-têtes List-Unsubscribe, pied et lien de
- * désabonnement, même garde LCAP. Jamais le SMTP principal ni Resend ; sans boîte disponible → refusé.
+ * désabonnement. Jamais le SMTP principal ni Resend ; sans boîte disponible → refusé.
+ * Seule différence : PAS de garde LCAP. Un test se fait vers sa propre adresse, pas vers un prospect :
+ * il part même sans adresse postale (le pied n'a alors pas de ligne d'adresse). Les vrais envois de
+ * campagne, eux, restent bloqués sans adresse complète (sendEmail, planification, activation).
  * Compte dans la journée de la boîte (journal « test »), sans créer d'envoi de campagne.
  */
 export async function sendTestFromSendingAccount(
@@ -520,9 +523,6 @@ export async function sendTestFromSendingAccount(
   if (!account) return { success: false, error: NO_SENDER_AVAILABLE };
 
   const senderInfo = await getSenderInfo(workspaceId);
-  const missingAddress = missingPostalAddressFields(senderInfo.companyInfo);
-  if (missingAddress.length > 0) return { success: false, error: postalAddressError(missingAddress) };
-
   applySendingAccount(senderInfo, account);
   const { html, text, unsubscribeUrl } = composeCampaignEmail(senderInfo, msg.body, `test-${account.id}-${Date.now().toString(36)}`);
   await sendViaSmtp(msg.to, msg.subject, html, text, senderInfo, unsubscribeUrl, generateMessageId(account.email));

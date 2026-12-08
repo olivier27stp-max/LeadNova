@@ -40,6 +40,7 @@ import CampaignReports from "@/components/CampaignReports";
 import { CityDropdown } from "@/components/ui/city-dropdown";
 import { useTranslation } from "@/components/LanguageProvider";
 import { missingPostalAddressFields } from "@/lib/compliance";
+import { isCompleteFollowUp } from "@/lib/follow-up-templates";
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -159,7 +160,8 @@ export default function CampaignDetailPage() {
   const [emailBody, setEmailBody] = useState("");
   const [emailSubjectNoForm, setEmailSubjectNoForm] = useState("");
   const [emailBodyNoForm, setEmailBodyNoForm] = useState("");
-  const [followUps, setFollowUps] = useState<FollowUpItem[]>([{ subject: "", body: "" }]);
+  // Liste vide = aucune relance pour cette campagne
+  const [followUps, setFollowUps] = useState<FollowUpItem[]>([]);
   const [hasUnsaved, setHasUnsaved] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -532,7 +534,7 @@ export default function CampaignDetailPage() {
           } else if (data.followUpSubject || data.followUpBody) {
             setFollowUps([{ subject: data.followUpSubject || "", body: data.followUpBody || "" }]);
           } else {
-            setFollowUps([{ subject: "", body: "" }]);
+            setFollowUps([]);
           }
           // Pre-fill selected from campaign contacts
           const ids = new Set<string>(
@@ -649,7 +651,7 @@ export default function CampaignDetailPage() {
       const res = await fetch(`/api/campaigns/${campaignId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ emailSubject, emailBody, emailSubjectNoForm, emailBodyNoForm, followUpSubject: followUps[0]?.subject || "", followUpBody: followUps[0]?.body || "", followUps }),
+        body: JSON.stringify({ emailSubject, emailBody, emailSubjectNoForm, emailBodyNoForm, followUps }),
       });
       if (!res.ok) throw new Error("Save failed");
       const updated = await res.json();
@@ -1255,7 +1257,7 @@ export default function CampaignDetailPage() {
           <AlertTriangle className="size-4 text-danger shrink-0" />
           <p className="text-foreground-secondary">
             <span className="font-medium text-danger">Envoi bloqué (LCAP) : </span>
-            l&apos;adresse postale de l&apos;entreprise est incomplète (manque : {missingAddress.join(", ")}). Chaque courriel doit la contenir.{" "}
+            l&apos;adresse postale de l&apos;entreprise est incomplète (manque : {missingAddress.join(", ")}). Chaque courriel de campagne doit la contenir. Les courriels de test (bouton « Tester ») partent quand même.{" "}
             <a href="/settings" className="text-accent underline font-medium">Paramètres → Entreprise</a>
           </p>
         </div>
@@ -1575,21 +1577,26 @@ export default function CampaignDetailPage() {
                         <RefreshCw className="size-4 text-accent" />
                         <CardTitle className="text-lg">Follow-up {idx + 1}</CardTitle>
                       </div>
-                      {followUps.length > 1 && (
-                        <button
-                          onClick={() => {
-                            setFollowUps(followUps.filter((_, i) => i !== idx));
-                            setHasUnsaved(true);
-                          }}
-                          className="p-1.5 rounded-md text-foreground-muted hover:text-danger hover:bg-danger-subtle transition-colors"
-                          title={t("common", "remove")}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      )}
+                      <button
+                        onClick={() => {
+                          setFollowUps(followUps.filter((_, i) => i !== idx));
+                          setHasUnsaved(true);
+                        }}
+                        className="p-1.5 rounded-md text-foreground-muted hover:text-danger hover:bg-danger-subtle transition-colors"
+                        title={t("campaignDetail", "removeFollowUp")}
+                        aria-label={t("campaignDetail", "removeFollowUp")}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-4">
+                    {!isCompleteFollowUp(fu) && (
+                      <p className="flex items-center gap-1.5 text-xs text-warning">
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                        {t("campaignDetail", "followUpIncomplete")}
+                      </p>
+                    )}
                     <div>
                       <label className="block text-sm font-medium text-foreground-secondary mb-1">
                         {t("campaignDetail", "followUpSubject")}
@@ -1652,6 +1659,10 @@ export default function CampaignDetailPage() {
                   </CardContent>
                 </Card>
               ))}
+
+              {followUps.length === 0 && (
+                <p className="text-sm text-foreground-muted px-1">{t("campaignDetail", "noFollowUps")}</p>
+              )}
 
               {/* Add follow-up button */}
               {followUps.length < 5 && (

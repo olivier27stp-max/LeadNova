@@ -195,14 +195,21 @@ test("« Tester » = courriel de campagne : mêmes From, Reply-To, en-têtes, pi
   assert.equal(db._tables.emailActivity.length, 1, "le test ne crée pas d'envoi de campagne");
 });
 
-test("« Tester » : adresse postale incomplète → refusé comme une campagne (LCAP)", async () => {
+test("« Tester » sans adresse postale → part quand même (test vers soi) ; la vraie campagne reste refusée (LCAP)", async () => {
   seed("smtp", "available");
   const company = (db._tables.appSettings[0].data as Record<string, Record<string, string>>).company;
-  company.address = "";
+  for (const k of ["address", "city", "province", "postalCode"]) company[k] = "";
   const r = await sendTestFromSendingAccount("ws", TEST_MSG);
-  assert.equal(r.success, false);
-  assert.match(String(r.error), /LCAP.*adresse/);
-  assertNothingLeft("Tester/LCAP");
+  assert.equal(r.success, true);
+  assert.equal(sent.length, 1);
+  assert.match(String(sent[0].from), /olivier@essayerlume\.com/);
+  assert.doesNotMatch(String(sent[0].text), /undefined|null|H2X|Canada/, "pied sans ligne d'adresse ni trou");
+  // Un vrai courriel de campagne, lui, ne part pas sans adresse
+  const campaign = await sendEmail("p1", "Lume", "Bonjour", "c1");
+  assert.equal(campaign.success, false);
+  assert.match(String(campaign.error), /LCAP.*adresse/);
+  assert.equal(sent.length, 1, "seul le test est parti");
+  assert.equal(db._tables.emailActivity?.length ?? 0, 0, "aucun envoi de campagne enregistré");
 });
 
 test("« Tester », boîte disponible → part de la boîte d'envoi, compté dans sa journée", async () => {

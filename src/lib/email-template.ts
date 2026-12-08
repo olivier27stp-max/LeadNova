@@ -40,7 +40,7 @@ function legalCompanyName(name: string): string {
 
 /**
  * Adresse postale (LCAP) + pays — seulement si elle est complète (adresse, ville, province, code postal).
- * Incomplète → "" : pas de ligne « Canada » seule. (L'envoi est de toute façon bloqué sans adresse complète.)
+ * Incomplète → "" : pas de ligne « Canada » seule. (Envoi de campagne bloqué sans adresse complète ; un test part sans.)
  */
 function postalAddressLine(info: CompanyInfo): string {
   if (missingPostalAddressFields(info).length > 0) return "";

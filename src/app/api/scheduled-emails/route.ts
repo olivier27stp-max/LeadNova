@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getWorkspaceContext } from "@/lib/workspace";
 import { postalAddressIssue } from "@/lib/compliance-server";
+import { campaignFollowUpTemplates } from "@/lib/follow-up-templates";
 
 // GET /api/scheduled-emails?campaignId=xxx
 export async function GET(request: NextRequest) {
@@ -51,15 +52,7 @@ export async function GET(request: NextRequest) {
         select: { followUps: true, followUpSubject: true, followUpBody: true },
       });
       if (campaign) {
-        const raw = campaign.followUps as unknown;
-        let templateCount = 0;
-        if (Array.isArray(raw)) {
-          templateCount = raw.filter((f: { subject?: string; body?: string }) => f.subject || f.body).length;
-        }
-        if (templateCount === 0 && campaign.followUpSubject && campaign.followUpBody) {
-          templateCount = 1;
-        }
-        followUpCount = Math.min(templateCount, maxFollowUps);
+        followUpCount = Math.min(campaignFollowUpTemplates(campaign).length, maxFollowUps);
       }
     } else if (email.prospectId) {
       contactCount = 1;

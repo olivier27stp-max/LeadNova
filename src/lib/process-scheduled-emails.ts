@@ -5,6 +5,7 @@ import { logActivity } from "./activity";
 import { pickCampaignMessage, formProviderLabel } from "./form-detection";
 import { isQuebecWeekend } from "./quebec-time";
 import { missingPostalAddressFields, postalAddressError } from "./compliance";
+import { campaignFollowUpTemplates } from "./follow-up-templates";
 
 /** Limite journalière atteinte : on reporte au lendemain, même heure (au lieu de marquer SENT/FAILED). */
 function nextDaySameTime(scheduledFor: Date): Date {
@@ -366,20 +367,8 @@ export async function processAutoFollowUps(): Promise<{ sent: number; errors: st
   });
 
   for (const campaign of campaigns) {
-    // Build ordered follow-up templates: prefer new followUps array, fall back to legacy fields
-    interface FollowUpTemplate { subject: string; body: string; }
-    const followUpTemplates: FollowUpTemplate[] = [];
-    const rawFollowUps = campaign.followUps as unknown;
-    if (Array.isArray(rawFollowUps) && rawFollowUps.length > 0) {
-      for (const fu of rawFollowUps) {
-        const f = fu as { subject?: string; body?: string };
-        if (f.subject || f.body) followUpTemplates.push({ subject: f.subject || "", body: f.body || "" });
-      }
-    }
-    // Fall back to legacy single follow-up fields
-    if (followUpTemplates.length === 0 && campaign.followUpSubject && campaign.followUpBody) {
-      followUpTemplates.push({ subject: campaign.followUpSubject, body: campaign.followUpBody });
-    }
+    // Follow-ups complets de la campagne (sujet + corps) ; tous supprimés = aucune relance
+    const followUpTemplates = campaignFollowUpTemplates(campaign);
     if (followUpTemplates.length === 0) continue; // No follow-up configured
 
     // Load workspace automation + company settings

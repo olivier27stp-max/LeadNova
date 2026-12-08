@@ -93,8 +93,9 @@ Email campaigns.
 | status | CampaignStatus | default DRAFT |
 | emailSubject | String? | |
 | emailBody | String? | |
-| followUpSubject | String? | |
-| followUpBody | String? | |
+| followUpSubject | String? | Ancien champ unique : premier follow-up complet de followUps (null si aucun), dérivé à la sauvegarde |
+| followUpBody | String? | idem |
+| followUps | Json | Follow-ups `[{subject, body}]`, 5 max ; vide = aucune relance ; envoyé seulement avec sujet ET corps (src/lib/follow-up-templates.ts) |
 | maxPerDay | Int | default 30 |
 | delayMinSeconds | Int | default 120 |
 | delayMaxSeconds | Int | default 300 |
