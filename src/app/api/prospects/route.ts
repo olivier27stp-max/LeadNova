@@ -10,6 +10,7 @@ import { getActiveWorkspaceId } from "@/lib/workspace";
 import { industryValuesForGroup } from "@/lib/industry-groups";
 import { conversionChance } from "@/lib/conversion-score";
 import { engagementScore } from "@/lib/engagement-score";
+import { autoTagWhere, isAutoTagId } from "@/lib/prospect-tags";
 
 // Allow long-running cleanup operations (up to 5 minutes)
 export const maxDuration = 300;
@@ -61,7 +62,7 @@ export async function GET(request: NextRequest) {
     const where: Record<string, unknown> = { archivedAt: null };
     if (workspaceId) where.workspaceId = workspaceId;
     if (status) where.status = status;
-    if (tag) where.tags = { has: tag };
+    if (tag && !isAutoTagId(tag)) where.tags = { has: tag };
     if (batch) where.importBatchId = batch;
     if (source) where.source = source;
     if (contactType) where.contactType = contactType;
@@ -103,6 +104,8 @@ export async function GET(request: NextRequest) {
     // ILIKE : « % » ou « _ » dans le nom de ville comparés tels quels (sinon « Saint_X » attrape d'autres villes)
     if (city) extraConditions.push({ OR: [{ city: { equals: likeLiteral(city), mode: "insensitive" } }, { searchCity: { equals: likeLiteral(city), mode: "insensitive" } }] });
     if (reviews === "small") extraConditions.push({ OR: [{ reviewCount: null }, { reviewCount: { lt: 20 } }] });
+    // Tag automatique (Jobber, sans site web, sans formulaire) : calculé d'après la fiche, pas stocké
+    if (tag && isAutoTagId(tag)) extraConditions.push(autoTagWhere(tag) ?? { id: "__aucun__" });
     if (reach === "email_real") extraConditions.push({ email: { not: null } }, { NOT: { email: "" } }, { emailGuessed: false });
     else if (reach === "email_guessed") extraConditions.push({ email: { not: null } }, { emailGuessed: true });
     else if (reach === "no_email") extraConditions.push({ OR: [{ email: null }, { email: "" }] });
@@ -837,7 +840,8 @@ export async function PATCH(request: NextRequest) {
 
     // Tags : liste d'identifiants (texte court), sans doublon
     if (Array.isArray(data.tags)) {
-      allowed.tags = Array.from(new Set((data.tags as unknown[]).filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 64))).slice(0, 50);
+      // Les tags automatiques (« auto:… ») ne se stockent pas : ils suivent la fiche
+      allowed.tags = Array.from(new Set((data.tags as unknown[]).filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 64 && !isAutoTagId(x)))).slice(0, 50);
     }
 
     // Tag « deviné » : modifiable à la main ; un courriel tapé à la main n'est plus « deviné »

@@ -11,7 +11,7 @@ import { useEnrichment } from "@/components/EnrichmentProvider";
 import { notifyJobsChanged, DISCOVERY_SEEN_EVENT, DISCOVERY_LIVE_EVENT, type DiscoverySeenDetail } from "@/lib/jobs-events";
 import { useTranslation } from "@/components/LanguageProvider";
 import { cn } from "@/lib/utils";
-import { TAG_COLOR_CLASSES, parseProspectTags, type ProspectTag } from "@/lib/prospect-tags";
+import { AUTO_TAGS, TAG_COLOR_CLASSES, autoTagIds, parseProspectTags, type ProspectTag } from "@/lib/prospect-tags";
 
 // ---------- Types ----------
 interface ProspectListItem {
@@ -240,17 +240,13 @@ function EngagementPill({ engagement }: { engagement?: { score: number; reasons:
 }
 
 function FormBadge({ status, provider, crm }: { status?: string | null; provider?: string | null; crm?: string | null }) {
+  // « Jobber », « Sans formulaire » et « Sans site web » sont des tags automatiques (affichés avec les tags)
   if (crm) {
+    if (crm === "Jobber") return null;
     return <span className="text-[10px] bg-success-subtle text-success px-1.5 py-0.5 rounded shrink-0 font-medium" title={`CRM concurrent détecté : ${crm}`}>{crm}</span>;
   }
   if (status === "HAS_FORM") {
     return <span className="text-[10px] bg-primary-subtle text-primary px-1.5 py-0.5 rounded shrink-0 font-medium" title={`Formulaire détecté : ${provider || "oui"}`}>Formulaire</span>;
-  }
-  if (status === "NO_FORM") {
-    return <span className="text-[10px] bg-background-muted text-foreground-secondary px-1.5 py-0.5 rounded shrink-0 font-medium" title="Aucun formulaire de contact sur le site">Sans form.</span>;
-  }
-  if (status === "NO_WEBSITE") {
-    return <span className="text-[10px] bg-background-muted text-foreground-secondary px-1.5 py-0.5 rounded shrink-0 font-medium" title="Aucun site web">Sans site</span>;
   }
   return null;
 }
@@ -328,6 +324,9 @@ const ProspectRow = memo(function ProspectRow({
             <span className="text-[10px] bg-warning-subtle text-warning px-1.5 py-0.5 rounded shrink-0 font-medium" title="Nom à vérifier">Review</span>
           )}
           <FormBadge status={prospect.contactFormStatus} provider={prospect.contactFormProvider} crm={prospect.competitorCrm} />
+          {AUTO_TAGS.filter((tg) => autoTagIds(prospect).includes(tg.id)).map((tg) => (
+            <span key={tg.id} className={cn("text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-medium", TAG_COLOR_CLASSES[tg.color])} title={`Tag automatique : ${tg.description}`}>{tg.name}</span>
+          ))}
           {tagDefs.filter((tg) => prospect.tags?.includes(tg.id)).map((tg) => (
             <span key={tg.id} className={cn("text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-medium", TAG_COLOR_CLASSES[tg.color])}>{tg.name}</span>
           ))}
@@ -2933,17 +2932,22 @@ export default function ProspectsPage() {
           <option value="not_found">Non trouvé{ownerStats ? ` (${ownerStats.notFound})` : ""}</option>
           <option value="pending">Pas encore cherché</option>
         </select>
-        {tagDefs.length > 0 && (
-          <select
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            className={cn("border border-border rounded-md px-3 py-2 text-sm bg-background text-foreground", tagFilter && "border-primary text-primary")}
-            title="Tags créés dans Paramètres → Prospects"
-          >
-            <option value="">Tag : tous</option>
-            {tagDefs.map((tg) => <option key={tg.id} value={tg.id}>{tg.name}</option>)}
-          </select>
-        )}
+        <select
+          value={tagFilter}
+          onChange={(e) => setTagFilter(e.target.value)}
+          className={cn("border border-border rounded-md px-3 py-2 text-sm bg-background text-foreground", tagFilter && "border-primary text-primary")}
+          title="Tags automatiques (d'après l'analyse du site) et tags créés dans Paramètres → Prospects"
+        >
+          <option value="">Tag : tous</option>
+          <optgroup label="Automatiques">
+            {AUTO_TAGS.map((tg) => <option key={tg.id} value={tg.id}>{tg.name}</option>)}
+          </optgroup>
+          {tagDefs.length > 0 && (
+            <optgroup label="Mes tags">
+              {tagDefs.map((tg) => <option key={tg.id} value={tg.id}>{tg.name}</option>)}
+            </optgroup>
+          )}
+        </select>
         <select
           value={ageFilter}
           onChange={(e) => setAgeFilter(e.target.value)}
@@ -3537,8 +3541,16 @@ export default function ProspectsPage() {
                     </div>
                     <div>
                       <label className="text-xs text-foreground-muted uppercase">Tags</label>
+                      {autoTagIds(selectedProspect).length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          {AUTO_TAGS.filter((tg) => autoTagIds(selectedProspect).includes(tg.id)).map((tg) => (
+                            <span key={tg.id} className={cn("text-xs px-2.5 py-1 rounded-full font-medium", TAG_COLOR_CLASSES[tg.color])} title={tg.description}>{tg.name}</span>
+                          ))}
+                          <span className="text-[11px] text-foreground-muted">automatiques (d&apos;après la fiche)</span>
+                        </div>
+                      )}
                       {tagDefs.length === 0 ? (
-                        <p className="text-xs text-foreground-muted mt-1">Aucun tag. Crée-les dans Paramètres → Prospects → Tags.</p>
+                        <p className="text-xs text-foreground-muted mt-1">Tes propres tags se créent dans Paramètres → Prospects → Tags.</p>
                       ) : (
                         <div className="flex flex-wrap gap-1.5 mt-1">
                           {tagDefs.map((tg) => {
