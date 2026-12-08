@@ -1098,14 +1098,17 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Final
   const reused = links.filter((l) => l.kind === "REUSED").length;
   const known = links.filter((l) => l.kind === "KNOWN").length;
   const cityLabel = settings.targetCities.length === 1 ? settings.targetCities[0] : `${settings.targetCities.length} villes`;
-  const warning = job.foundCount === 0 && agg.queriesFailed > 0
-    ? `${agg.queriesFailed}/${agg.queriesAttempted} recherche(s) Google Maps en échec. ${agg.errors[0] ?? ""}`.trim()
-    : undefined;
+  // Recherche Google des zones desservies en échec (clé expirée…) : signalé dans le bilan, pas seulement dans le journal
+  const placesFailure = agg.errors.find((e) => e.startsWith("Recherche Google (zones desservies)"));
+  const warning = [
+    job.foundCount === 0 && agg.queriesFailed > 0 ? `${agg.queriesFailed}/${agg.queriesAttempted} recherche(s) Google Maps en échec. ${agg.errors[0] ?? ""}`.trim() : null,
+    placesFailure ? `${placesFailure.replace(/^Recherche Google \(zones desservies\) : /, "Entreprises sans adresse non cherchées : ")}` : null,
+  ].filter(Boolean).join(" · ") || undefined;
 
   const log: LogActivityParams = {
     workspaceId: job.workspaceId,
     action: "discovery_completed",
-    type: job.error ? "error" : cancelled ? "warning" : newTotal > 0 ? "success" : "info",
+    type: job.error ? "error" : cancelled || placesFailure ? "warning" : newTotal > 0 ? "success" : "info",
     title: job.error ? "Découverte arrêtée (Google Maps refuse les recherches)" : cancelled ? "Découverte arrêtée" : "Découverte terminée",
     details: `${newTotal} nouveaux prospects, ${known + reused} déjà connus, ${job.filteredOut} rejetés sur ${job.foundCount} entreprises (${cityLabel})`,
     importBatchId: newTotal > 0 ? job.batchId : undefined,

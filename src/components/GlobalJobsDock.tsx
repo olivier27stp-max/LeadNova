@@ -36,6 +36,8 @@ interface DiscoveryView {
   totalCities: number;
   completedCities: number;
   error?: string;
+  /** Bilan (warning : recherche Google des zones desservies en échec, etc.) */
+  result?: { warning?: unknown };
 }
 
 /** Temps restant estimé (vitesse moyenne depuis le début) ; rien tant qu'il n'y a pas de quoi estimer */
@@ -239,7 +241,8 @@ export default function GlobalJobsDock() {
         ].filter(Boolean).join(" · ")
       : state === "error"
         ? d.error || "La découverte a échoué."
-        : `${nouveaux(d.newCount)}${d.knownCount ? `, ${d.knownCount} déjà connus` : ""}${d.filteredOut ? `, ${d.filteredOut} rejetés` : ""}`;
+        : `${nouveaux(d.newCount)}${d.knownCount ? `, ${d.knownCount} déjà connus` : ""}${d.filteredOut ? `, ${d.filteredOut} rejetés` : ""}${
+            typeof d.result?.warning === "string" && d.result.warning ? ` · ⚠ ${d.result.warning}` : ""}`;
     rows.push(
       <JobRow
         key={`discovery-${d.jobId}`}
