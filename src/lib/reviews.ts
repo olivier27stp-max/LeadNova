@@ -3,7 +3,7 @@
  * (rythme des avis, plaintes, propriétaire qui répond lui-même).
  *
  * - Outscraper (si OUTSCRAPER_API_KEY) : jusqu'à 30 avis les plus récents + réponses du propriétaire.
- * - Sinon Google Places (GOOGLE_PLACES_API_KEY) : 5 avis max, sans les réponses du propriétaire.
+ * - Sinon (pas de clé Outscraper) Google Places (GOOGLE_PLACES_API_KEY) : 5 avis max, sans les réponses du propriétaire.
  */
 
 export interface ReviewItem {
@@ -96,6 +96,8 @@ export async function fetchRecentReviews(companyName: string, city: string | nul
     if (outscraperKey) {
       const r = await viaOutscraper(query, outscraperKey);
       if (r && r.reviews.length > 0) return r;
+      // Jamais de repli Google Places ici : sa recherche avec avis est payante (la clé sert à la découverte, en gratuit)
+      return null;
     }
     const placesKey = process.env.GOOGLE_PLACES_API_KEY;
     if (placesKey) return await viaPlaces(query, placesKey);

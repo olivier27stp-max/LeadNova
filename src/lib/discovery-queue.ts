@@ -927,10 +927,12 @@ type TaskStats = {
 };
 
 function aggregate(tasks: { stats: unknown }[]) {
-  const t = { queriesAttempted: 0, queriesWithResults: 0, queriesFailed: 0, queriesSkipped: 0, records: 0, avoided: 0, errors: [] as string[], drops: {} as Record<string, number> };
+  const t = { queriesAttempted: 0, queriesWithResults: 0, queriesFailed: 0, queriesSkipped: 0, records: 0, avoided: 0, placesBought: 0, errors: [] as string[], drops: {} as Record<string, number> };
   for (const row of tasks) {
     const st = (row.stats ?? {}) as TaskStats;
     for (const q of st.queries ?? []) {
+      t.placesBought += q.placesBought ?? 0;
+      if (q.kind === "places") continue; // passe Google seule d'une recherche en mémoire : pas une recherche Google Maps de plus
       t.queriesAttempted++;
       if (q.error) { t.queriesFailed++; t.errors.push(`${q.query}: ${q.error}`); }
       else if (q.received > 0) t.queriesWithResults++;
@@ -1119,6 +1121,7 @@ async function finalizeDiscovery(job: JobRow, cancelled: boolean): Promise<Final
       queries_skipped: agg.queriesSkipped,
       queries_avoided: agg.avoided,
       results_billed: agg.records,
+      service_area_bought: agg.placesBought,
       estimated_cost_usd: Math.round(agg.records * PRICE_PER_RESULT * 100) / 100,
       errors: agg.errors.slice(0, 5),
       cities: settings.targetCities.length,
