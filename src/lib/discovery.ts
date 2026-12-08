@@ -4,7 +4,7 @@ import { calculateLeadScore } from "./lead-scoring";
 import { Prisma } from "@/generated/prisma/client";
 import { validateCompanyNames, localCleanCompanyName } from "./company-name-validation";
 import { checkRelevanceBatch } from "./relevance-check";
-import { municipalityPopulation, neighbourMunicipalities, targetCityFor } from "./geo-qc";
+import { locate, municipalityPopulation, neighbourMunicipalities, targetCityFor } from "./geo-qc";
 
 // ─── Targeting settings loader ────────────────────────────
 export interface TargetingSettings {
@@ -312,6 +312,8 @@ export interface SearchResult {
   mainCategory?: string; // catégorie principale seulement (sans les sous-catégories)
   placeId?: string; // identifiant Google Maps (dédoublonnage sûr)
   searchCity?: string; // ville ciblée à laquelle l'entreprise est rattachée
+  province?: string; // province du code postal (QC, ON…) ; absente pour une entreprise « zone desservie »
+  country?: string; // code pays Google (CA, US…)
   _searchQuery?: string; // internal: the query that found this result
   _queries?: string[]; // toutes les recherches qui l'ont ramenée
   _rank?: number; // position dans la recherche (1 = premier résultat)
@@ -413,20 +415,11 @@ async function searchPlaces(query: string, city: string, region = "CA", page: Se
   const placesKey = process.env.GOOGLE_PLACES_API_KEY;
   const lang = region === "CA" ? "fr" : "en";
 
-  // Outscraper d'abord. 0 résultat = 0 résultat. En cas d'erreur, Google Places seulement si sa clé existe ;
-  // sinon on relance la vraie erreur d'Outscraper (clé ou crédits refusés → toute la découverte s'arrête).
-  // Résultat déjà payé, resté « en attente » : seulement relu chez Outscraper (jamais de repli payant)
-  if (page.pendingLocation && outscrapeKey) return searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
-  if (outscrapeKey) {
-    try {
-      return await searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
-    } catch (err) {
-      if (!placesKey || (page.skip ?? 0) > 0) throw err;
-      // Le repli est une recherche payée de plus : refusé après « Arrêter » (ou si la ville n'est plus à ce serveur)
-      if (page.beforeSend && !(await page.beforeSend())) throw new CancelledError();
-      console.error(`[discovery] Outscraper error, falling back to Google Places:`, err);
-    }
-  }
+  // Outscraper. 0 résultat = 0 résultat ; une erreur est relancée telle quelle (clé ou crédits refusés → toute la
+  // découverte s'arrête). Plus de repli vers la recherche Google Places COMPLÈTE en cas d'erreur : elle est payante
+  // (≈ 35 $ / 1 000 recherches) et la clé Google sert maintenant à la recherche par identifiants, gratuite (searchPlaceIds).
+  if (outscrapeKey) return searchViaOutscraper(query, city, outscrapeKey, region, lang, page);
+  // Sans clé Outscraper seulement (configuration explicite) : recherche Google Places complète
   if (placesKey) {
     return searchViaGooglePlaces(query, city, placesKey, lang, region, page.beforeSend);
   }
@@ -454,6 +447,7 @@ interface OutscraperResult {
   postal_code?: string;
   place_id?: string;
   google_id?: string;
+  country_code?: string;
 }
 
 const OUTSCRAPER_TIMEOUT_MS = 90_000;
@@ -507,6 +501,90 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
   // Page suivante (résultats 21 à 40…) : Outscraper saute les N premiers (multiple de 20)
   if (page.skip) params.set("skipPlaces", String(page.skip));
 
+  const data = await outscraperGet(params, apiKey, page);
+  // Outscraper returns { data: [[...results]] } for search-v3
+  const results: OutscraperResult[] | null = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : null);
+  // Réponse 200 sans liste : une erreur, pas « 0 résultat » (sinon la recherche serait crue faite)
+  if (!results) throw new Error(`Réponse Outscraper sans données (clés : ${Object.keys(data || {}).join(", ") || "aucune"})`);
+
+  return results
+    .filter((r) => r.name)
+    .map((r, i) => mapOutscraperResult(r, query, city, (page.skip ?? 0) + i + 1));
+}
+
+/**
+ * Fiches complètes de plusieurs identifiants Google (une recherche Outscraper par identifiant, facturée 1 fiche chacune).
+ * Sert aux entreprises trouvées par Google Places mais absentes de la recherche par mot-clé d'Outscraper, surtout les
+ * entreprises « zone desservie » (sans adresse publique), qu'Outscraper ne renvoie jamais par mot-clé.
+ * `ranks` : position de chaque identifiant dans la recherche Google.
+ */
+export async function fetchPlacesByIds(ids: string[], query: string, city: string, apiKey: string, region = "CA", lang = "fr", page: SearchPage = {}, ranks: Map<string, number> = new Map()): Promise<SearchResult[]> {
+  const params = new URLSearchParams();
+  for (const id of ids) params.append("query", id);
+  params.set("limit", "1");
+  params.set("async", "false");
+  params.set("language", lang);
+  params.set("region", region);
+  const data = await outscraperGet(params, apiKey, page);
+  if (!Array.isArray(data?.data)) throw new Error(`Réponse Outscraper sans données (clés : ${Object.keys(data || {}).join(", ") || "aucune"})`);
+  // Une liste par identifiant demandé (vide si Google ne connaît plus la fiche)
+  const results: OutscraperResult[] = (data.data as unknown[]).flatMap((g) => (Array.isArray(g) ? g : g ? [g] : [])) as OutscraperResult[];
+  return results
+    .filter((r) => r.name)
+    .map((r, i) => {
+      const id = r.place_id || r.google_id;
+      return mapOutscraperResult(r, query, city, (id && ranks.get(id)) || i + 1);
+    });
+}
+
+/** Province d'un code postal canadien (1re lettre). */
+const POSTAL_PROVINCE: Record<string, string> = {
+  A: "NL", B: "NS", C: "PE", E: "NB", G: "QC", H: "QC", J: "QC", K: "ON", L: "ON", M: "ON", N: "ON", P: "ON", R: "MB", S: "SK", T: "AB", V: "BC", X: "NT", Y: "YT",
+};
+const POSTAL_RE = /\b([ABCEGHJ-NPRSTVXY])\d[A-Z][ -]?\d[A-Z]\d\b/;
+
+/**
+ * Province d'un résultat (QC, ON…), « US »… pour un autre pays, null si inconnue (entreprise sans adresse).
+ * Code postal d'abord, sinon « , ON » dans l'adresse.
+ */
+export function provinceOf(r: Pick<SearchResult, "province" | "country" | "address">): string | null {
+  if (r.country && r.country.toUpperCase() !== "CA") return r.country.toUpperCase();
+  if (r.province) return r.province;
+  const address = (r.address || "").toUpperCase();
+  const postal = address.match(POSTAL_RE);
+  if (postal) return POSTAL_PROVINCE[postal[1]] ?? null;
+  const code = address.match(/,\s*(AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)\b/);
+  return code ? code[1] : null;
+}
+
+function mapOutscraperResult(r: OutscraperResult, query: string, city: string, rank: number): SearchResult {
+  let website = r.website || r.site || undefined;
+  if (website && !/^https?:\/\//i.test(website)) {
+    website = "https://" + website;
+  }
+  const postal = (r.postal_code || "").toUpperCase().trim();
+  return {
+    companyName: r.name!,
+    website,
+    address: r.full_address || r.address || undefined,
+    phone: r.phone || undefined,
+    googleMapsUrl: r.location_link || r.google_maps_url || undefined,
+    city: r.city || normalizeCityName(city),
+    industry: r.type || r.category || query.replace(city, "").trim(),
+    source: "outscraper",
+    reviewCount: r.reviews,
+    googleCategory: [r.type, r.category, r.subtypes].filter(Boolean).join(", ") || undefined,
+    mainCategory: r.type || r.category || undefined,
+    placeId: r.place_id || r.google_id || undefined,
+    province: (/^[A-Z]\d[A-Z]/.test(postal) && POSTAL_PROVINCE[postal[0]]) || undefined,
+    country: r.country_code || undefined,
+    _rank: rank,
+  };
+}
+
+/** Appel Outscraper (recherche ou fiches par identifiant) : erreurs de clé/crédits, réponse « en attente » relue sans repayer. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function outscraperGet(params: URLSearchParams, apiKey: string, page: SearchPage): Promise<any> {
   let data;
   if (page.pendingLocation) {
     // Reprise : recherche déjà envoyée (et payée) avant la coupure, restée « en attente » → relue gratuitement
@@ -534,36 +612,63 @@ async function searchViaOutscraper(query: string, city: string, apiKey: string, 
       data = await pollOutscraper(data, apiKey);
     }
   }
-  data = outscraperPayload(data);
-  // Outscraper returns { data: [[...results]] } for search-v3
-  const results: OutscraperResult[] | null = Array.isArray(data?.data?.[0]) ? data.data[0] : (Array.isArray(data?.data) ? data.data : null);
-  // Réponse 200 sans liste : une erreur, pas « 0 résultat » (sinon la recherche serait crue faite)
-  if (!results) throw new Error(`Réponse Outscraper sans données (clés : ${Object.keys(data || {}).join(", ") || "aucune"})`);
+  return outscraperPayload(data);
+}
 
-  return results
-    .filter((r) => r.name)
-    .map((r, i) => {
-      let website = r.website || r.site || undefined;
-      if (website && !/^https?:\/\//i.test(website)) {
-        website = "https://" + website;
-      }
+// ─── Google Places : identifiants seulement (gratuit) ─────────────────
 
-      return {
-        companyName: r.name!,
-        website,
-        address: r.full_address || r.address || undefined,
-        phone: r.phone || undefined,
-        googleMapsUrl: r.location_link || r.google_maps_url || undefined,
-        city: r.city || normalizeCityName(city),
-        industry: r.type || r.category || query.replace(city, "").trim(),
-        source: "outscraper",
-        reviewCount: r.reviews,
-        googleCategory: [r.type, r.category, r.subtypes].filter(Boolean).join(", ") || undefined,
-        mainCategory: r.type || r.category || undefined,
-        placeId: r.place_id || r.google_id || undefined,
-        _rank: (page.skip ?? 0) + i + 1,
-      };
+/**
+ * Masque de champs de la recherche Google Places par identifiants. Avec SEULEMENT ces champs, Google facture le SKU
+ * « Text Search Essentials (IDs Only) » : gratuit et illimité. NE RIEN AJOUTER : tout autre champ (nom, adresse,
+ * pureServiceAreaBusiness…) fait passer la recherche au SKU Pro ou Enterprise (payants, 32–35 $ / 1 000 recherches).
+ */
+export const PLACES_IDS_FIELD_MASK = "places.id,nextPageToken";
+const PLACES_IDS_PAGES = 3; // 3 × 20 = 60 identifiants au plus (limite de Google)
+/** Clé Google refusée (API non activée, clé restreinte) : plus d'appels jusqu'au prochain redémarrage (nouvelle clé = redéploiement) */
+let placesBroken: string | null = null;
+
+/**
+ * Identifiants Google des entreprises d'une recherche, entreprises « zone desservie » comprises (sans adresse publique :
+ * invisibles pour la recherche par mot-clé d'Outscraper). Centrée sur la localité (coordonnées de geo-qc).
+ */
+export async function searchPlaceIds(query: string, locality: string, apiKey: string, region = "CA"): Promise<string[]> {
+  if (placesBroken) throw new Error(placesBroken);
+  const where = locate(locality) ?? getCityCoords(locality);
+  const body: Record<string, unknown> = {
+    textQuery: query,
+    languageCode: region === "CA" ? "fr" : "en",
+    regionCode: region,
+    pageSize: 20,
+    includePureServiceAreaBusinesses: true,
+    ...(where && { locationBias: { circle: { center: { latitude: where.lat, longitude: where.lng }, radius: SEARCH_RADIUS_METERS } } }),
+  };
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  for (let p = 0; p < PLACES_IDS_PAGES; p++) {
+    const res = await fetch("https://places.googleapis.com/v1/places:searchText", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Goog-Api-Key": apiKey, "X-Goog-FieldMask": PLACES_IDS_FIELD_MASK },
+      body: JSON.stringify(pageToken ? { ...body, pageToken } : body),
+      signal: AbortSignal.timeout(15_000),
     });
+    if (!res.ok) {
+      const text = (await res.text().catch(() => "")).slice(0, 200);
+      const message = `Google Places ${res.status} : ${text}`;
+      if (res.status === 401 || res.status === 403 || (res.status === 400 && /api.?key/i.test(text))) placesBroken = `Clé Google Places refusée (${res.status}) — vérifie GOOGLE_PLACES_API_KEY et l'API « Places API (New) ». ${text}`;
+      if (p > 0) break; // pages déjà reçues gardées
+      throw new Error(placesBroken ?? message);
+    }
+    const data = await res.json();
+    for (const place of (data.places ?? []) as { id?: string }[]) if (place.id && !ids.includes(place.id)) ids.push(place.id);
+    pageToken = data.nextPageToken;
+    if (!pageToken) break;
+  }
+  return ids;
+}
+
+/** Tests : oublie une clé refusée. */
+export function resetPlacesState() {
+  placesBroken = null;
 }
 
 // ─── Google Places fallback ─────────────────
@@ -691,6 +796,8 @@ const PAGE_SIZE = 20;
 const MAX_DEPTH = 60;
 const DEEPEN_MIN_RATIO = 0.6;
 const CONCURRENCY = 4;
+/** Fiches complètes achetées au plus par recherche, pour les identifiants Google encore inconnus */
+const MAX_PLACES_DETAILS = 40;
 /** L'API ignore « skipPlaces » (même page renvoyée) : plus de pages suivantes pour ce serveur */
 let skipUnsupported = false;
 
@@ -699,6 +806,9 @@ export interface PlannedQuery {
   kind: "main" | "neighbour";
   locality: string;
   term: string;
+  /** Recherche faite il y a moins de 30 jours (mémoire) : seulement la recherche Google par identifiants, gratuite,
+   *  pour rattraper les entreprises « zone desservie » sans repayer la recherche Outscraper */
+  placesOnly?: boolean;
 }
 
 /** Recherches d'une ville : modèles du Ciblage, puis chaque terme × ville, puis les voisines (2 meilleurs termes). */
@@ -765,12 +875,17 @@ export interface CityContext {
 
 export interface QueryStat {
   query: string;
+  /** main | neighbour ; « places » = recherche Google seulement (mémoire), jamais mémorisée */
   kind: string;
   locality: string;
   received: number;
   relevantNew: number;
   pages: number;
   error?: string;
+  /** Recherche Google par identifiants en échec (la recherche Outscraper, elle, a réussi) */
+  placesError?: string;
+  /** Fiches achetées chez Outscraper pour des identifiants Google inconnus */
+  placesBought?: number;
   /** Interrompue par un arrêt (« Arrêter », clé refusée) : pages suivantes peut-être manquantes, jamais mémorisée */
   truncated?: boolean;
 }
@@ -795,6 +910,27 @@ export interface CitySearch {
 }
 
 const pageKey = (query: string, skip = 0) => `${queryKey(query)}#${skip}`;
+/** Page des entreprises ajoutées par la recherche Google par identifiants (fiches achetées ou rejets réutilisés) */
+const placesPageKey = (query: string) => `${queryKey(query)}#places`;
+
+/**
+ * Fiches déjà payées d'entreprises rejetées par une découverte précédente (discovery_rejections.data) :
+ * réutilisées sans repayer, et jugées à nouveau par les filtres (un rejet d'un autre métier peut être pertinent ici).
+ */
+async function rejectedResultsByPlace(workspaceId: string, ids: string[]): Promise<Map<string, SearchResult>> {
+  const out = new Map<string, SearchResult>();
+  if (ids.length === 0) return out;
+  const rows = await prisma.discoveryRejection.findMany({
+    where: { workspaceId, OR: ids.map((id) => ({ data: { path: ["placeId"], equals: id } })) },
+    orderBy: { createdAt: "desc" },
+    select: { data: true },
+  });
+  for (const row of rows) {
+    const d = row.data as unknown as SearchResult | null;
+    if (d?.placeId && d.companyName && !out.has(d.placeId)) out.set(d.placeId, d);
+  }
+  return out;
+}
 
 /** Pages déjà reçues d'une recherche de ville, réutilisables par une autre mesure de la même ville. */
 export function buildPageCache(search: CitySearch): Map<string, SearchResult[]> {
@@ -941,6 +1077,10 @@ type Verdict = { keep: true; needsSiteProof?: boolean } | { keep: false; stage: 
 
 /** Filtres rapides (sans visite du site) : industrie, catégorie Google, mots bloqués. */
 function quickVerdict(r: SearchResult, ctx: CityContext, words: string[]): Verdict {
+  // Hors Québec (ex. une entreprise de Toronto ramenée par « isolation Drummondville ») : jamais gardée.
+  // Province inconnue (entreprise « zone desservie », sans adresse) : gardée, elle a été trouvée près de la ville.
+  const province = ctx.settings.region === "CA" ? provinceOf(r) : null;
+  if (province && province !== "QC") return { keep: false, stage: "hors_quebec", reason: `Hors Québec (${province}${r.address ? ` : ${r.address}` : ""})` };
   const keywords = [...ctx.settings.keywords, ...ctx.terms];
   const queries = r._queries?.length ? r._queries : [r._searchQuery || ""];
   // Non pertinent seulement si TOUTES les recherches qui l'ont ramené le disent (plus de dépendance à l'ordre d'arrivée)
@@ -963,7 +1103,12 @@ function quickVerdict(r: SearchResult, ctx: CityContext, words: string[]): Verdi
 // ─── 1) Recherches Google Maps ───
 
 export async function searchCity(ctx: CityContext): Promise<CitySearch> {
-  const isOutscraper = !!process.env.OUTSCRAPER_API_KEY;
+  const outscraperKey = process.env.OUTSCRAPER_API_KEY;
+  const isOutscraper = !!outscraperKey;
+  // Recherche Google par identifiants (gratuite) + fiches Outscraper des inconnus : les entreprises « zone desservie »
+  const placesKey = process.env.GOOGLE_PLACES_API_KEY;
+  // (pas pour le banc d'essai, qui mesure les plans de recherche Outscraper sans tenir compte de la liste)
+  const placesOn = !!placesKey && isOutscraper && !ctx.ignoreExisting;
   const normalizedCity = normalizeCityName(ctx.city);
   const planned = buildCityQueries(ctx.city, ctx.settings, ctx.terms, ctx.plan, ctx.targetCities, isOutscraper);
   const skipped: CitySearch["skipped"] = [];
@@ -973,7 +1118,12 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   let capped = 0;
   for (const q of planned) {
     const recent = ctx.memory?.recent.get(queryKey(q.query));
-    if (recent) { skipped.push({ query: q.query, prospectIds: recent }); continue; }
+    if (recent) {
+      skipped.push({ query: q.query, prospectIds: recent });
+      // Déjà cherchée chez Outscraper : seulement Google (gratuit), qui rattrape les entreprises sans adresse
+      if (placesOn) toRun.push({ ...q, placesOnly: true });
+      continue;
+    }
     if (q.kind === "main") {
       if (mainCount >= cap) { capped++; continue; }
       mainCount++;
@@ -986,6 +1136,8 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   const existing = await loadExisting(ctx.workspaceId, ctx.ignoreExisting);
   const words = tradeWords(ctx);
   const run = { names: new Set<string>(), phones: new Set<string>(), sites: new Set<string>(), places: new Set<string>() };
+  // Fiches Google déjà prises en charge par une passe « zones desservies » (achetées ou réutilisées)
+  const claimed = new Set<string>();
   // Entreprise jamais vue (ni dans la liste, ni plus tôt dans cette ville) ? Marque aussi qu'elle est vue.
   const isFresh = (r: SearchResult): boolean => {
     const name = r.companyName.toLowerCase().trim();
@@ -1003,6 +1155,15 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
   let stopAll = false;
   let done = 0;
   const total = toRun.length;
+  // Juste avant chaque envoi payé : pas après « Arrêter », un refus de crédits, ni par un serveur qui n'a plus la ville
+  const canPay = async () => !stopAll && !ctx.isCancelled() && (!ctx.canSend || (await ctx.canSend())) && !stopAll;
+  // Requêtes en base des recherches lancées en parallèle : une à la fois (règle du projet, pool Prisma)
+  let dbChain: Promise<unknown> = Promise.resolve();
+  const serialDb = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const p = dbChain.then(fn);
+    dbChain = p.catch(() => undefined);
+    return p;
+  };
   // Cible de la découverte : assez d'entreprises nouvelles et pertinentes → plus de nouvelles recherches dans la ville
   let relevantTotal = 0;
   const enough = () => ctx.wantNew != null && relevantTotal >= Math.max(1, ctx.wantNew) * 2;
@@ -1041,7 +1202,7 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
         delete out.pending![key];
       }
     }
-    const beforeSend = async () => !stopAll && !ctx.isCancelled() && (!ctx.canSend || (await ctx.canSend())) && !stopAll;
+    const beforeSend = canPay;
     const onPending = async (location: string) => { out.pending![key] = location; await checkpoint(); };
     for (let attempt = 1; attempt <= 2; attempt++) {
       // Aucune recherche payée après « Arrêter » ou un refus de crédits (nouvel essai compris), même cliqué sur un autre
@@ -1083,12 +1244,83 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       };
     });
 
+  /**
+   * Recherche Google par identifiants (gratuite), puis fiches des identifiants inconnus : rejets d'une découverte
+   * précédente réutilisés sans repayer, les autres achetés chez Outscraper (≈ 3 $ / 1 000). Page « #places » gardée
+   * comme les autres (reprise sans repayer). Une erreur Google n'arrête rien : la recherche Outscraper est déjà faite.
+   */
+  const placesPass = async (q: PlannedQuery, stat: QueryStat, absorb: (page: SearchResult[], key: string, billed: number) => number): Promise<void> => {
+    const key = placesPageKey(q.query);
+    const lang = ctx.settings.region === "CA" ? "fr" : "en";
+    const hit = ctx.pageCache?.get(key);
+    if (hit) { absorb(tag(hit.map((r) => ({ ...r })), q), key, 0); return; }
+    const waiting = ctx.pendingLocations?.get(key);
+    if (waiting) {
+      // Fiches déjà payées, restées « en attente » à la coupure : relues gratuitement
+      ctx.pendingLocations!.delete(key);
+      out.pending![key] = waiting;
+      try {
+        const rs = await fetchPlacesByIds([], q.query, q.locality, outscraperKey!, ctx.settings.region, lang, { pendingLocation: waiting });
+        absorb(tag(rs, q), key, rs.length);
+        await checkpoint();
+      } finally {
+        delete out.pending![key];
+      }
+      return;
+    }
+    // Reprise : recherche finie avant la coupure → aucune fiche payée de plus
+    if (ctx.finishedQueries?.has(q.query)) return;
+    let ids: string[];
+    try {
+      ids = await searchPlaceIds(q.query, q.locality, placesKey!, ctx.settings.region);
+    } catch (error) {
+      stat.placesError = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      console.error(`[discovery] recherche Google « ${q.query} » en échec :`, stat.placesError);
+      return;
+    }
+    const ranks = new Map(ids.map((id, i) => [id, i + 1] as [string, number]));
+    // Inconnues seulement : ni déjà reçues dans cette ville (recherche Outscraper comprise), ni déjà dans la liste (archivées comprises)
+    const unseen = ids.filter((id) => !run.places.has(id) && !existing.byPlace.has(id) && !claimed.has(id));
+    for (const id of unseen) claimed.add(id); // une recherche voisine lancée en même temps ne la rachète pas
+    if (unseen.length === 0) {
+      out.pages![key] = [out.results.length, out.results.length]; // rien à acheter : gardé (pas refait à la reprise)
+      return;
+    }
+    const reused = await serialDb(() => rejectedResultsByPlace(ctx.workspaceId, unseen));
+    const toBuy = unseen.filter((id) => !reused.has(id)).slice(0, MAX_PLACES_DETAILS);
+    let bought: SearchResult[] = [];
+    let paid = 0;
+    if (toBuy.length > 0) {
+      if (!(await canPay())) { stopAll = true; stat.truncated = true; return; }
+      const onPending = async (location: string) => { out.pending![key] = location; await checkpoint(); };
+      try {
+        bought = await fetchPlacesByIds(toBuy, q.query, q.locality, outscraperKey!, ctx.settings.region, lang, { onPending }, ranks);
+        paid = toBuy.length;
+        stat.placesBought = toBuy.length;
+      } catch (error) {
+        if (error instanceof DiscoveryQuotaError) { out.quotaError = error.message; stopAll = true; stat.truncated = true; return; }
+        stat.placesError = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+        console.error(`[discovery] fiches Google de « ${q.query} » en échec :`, stat.placesError);
+      } finally {
+        delete out.pending![key];
+      }
+    }
+    const page = [
+      ...unseen.filter((id) => reused.has(id)).map((id) => ({ ...reused.get(id)!, _rank: ranks.get(id) })),
+      ...bought,
+    ].sort((a, b) => (a._rank ?? 99) - (b._rank ?? 99));
+    absorb(tag(page, q), key, paid);
+    if (paid > 0) await checkpoint();
+  };
+
   /** Lance une recherche (+ pages suivantes si rentables) ; renvoie [reçus, nouveaux selon la règle d'arrêt]. */
   const exec = async (q: PlannedQuery): Promise<[number, number]> => {
-    const stat: QueryStat = { query: q.query, kind: q.kind, locality: q.locality, received: 0, relevantNew: 0, pages: 0 };
+    const stat: QueryStat = { query: q.query, kind: q.placesOnly ? "places" : q.kind, locality: q.locality, received: 0, relevantNew: 0, pages: 0 };
     let freshForStop = 0;
     let cut = false; // l'arrêt a coupé CETTE recherche (page refusée, ou page suivante voulue mais jamais demandée)
-    const absorb = (page: SearchResult[], skip: number, cached: boolean): number => {
+    // Outscraper facture une recherche vide comme 1 résultat
+    const billedFor = (rs: SearchResult[], cached: boolean) => (cached ? 0 : isOutscraper ? Math.max(1, rs.length) : rs.length);
+    const absorb = (page: SearchResult[], key: string, billed: number): number => {
       let rel = 0;
       for (const r of page) {
         const fresh = isFresh(r);
@@ -1100,17 +1332,17 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
       stat.received += page.length;
       stat.relevantNew += rel;
       stat.pages++;
-      // Outscraper facture une recherche vide comme 1 résultat
-      if (!cached) out.records += isOutscraper ? Math.max(1, page.length) : page.length;
-      out.pages![pageKey(q.query, skip)] = [out.results.length, out.results.length + page.length];
+      out.records += billed;
+      out.pages![key] = [out.results.length, out.results.length + page.length];
       out.results.push(...page);
       return rel;
     };
     try {
+      if (!q.placesOnly) {
       const first = await fetchPage(q);
       if (!first) { cut = true; return [0, 0]; } // fetchPage ne renvoie null qu'après un arrêt ou un refus
       const page1 = tag(first.rs, q);
-      let lastRel = absorb(page1, 0, first.cached);
+      let lastRel = absorb(page1, pageKey(q.query, 0), billedFor(page1, first.cached));
       if (!first.cached) await checkpoint(); // page payée sauvegardée tout de suite (un redémarrage ne la repaie pas)
       let last = page1;
       // Profondeur adaptative : page suivante seulement si la précédente est pleine et surtout faite d'entreprises nouvelles et pertinentes
@@ -1137,9 +1369,13 @@ export async function searchCity(ctx: CityContext): Promise<CitySearch> {
           break;
         }
         last = tag(next.rs, q);
-        lastRel = absorb(last, skip, next.cached);
+        lastRel = absorb(last, pageKey(q.query, skip), billedFor(last, next.cached));
         if (!next.cached) await checkpoint();
       }
+      }
+      // Entreprises que seule la recherche Google voit (« zone desservie », sans adresse) : identifiants gratuits,
+      // fiches complètes achetées chez Outscraper pour les inconnues seulement
+      if (placesOn && !stopAll) await placesPass(q, stat, absorb);
     } catch (error) {
       if (stopAll) cut = true;
       stat.error = (error instanceof Error ? error.message : String(error)).slice(0, 300);
@@ -1310,6 +1546,8 @@ export async function processCity(
   };
   out.reused = [...new Set(search.skipped.flatMap((s) => s.prospectIds))];
   for (const e of search.queries) if (e.error) out.errors.push(`${e.query}: ${e.error}`);
+  // Recherche Google des zones desservies : une ligne par motif (une clé refusée ferait sinon une ligne par recherche)
+  for (const m of new Set(search.queries.map((e) => e.placesError).filter(Boolean))) out.errors.push(`Recherche Google (zones desservies) : ${m}`);
 
   // Dédoublonnage : même identifiant Google, sinon même nom dans la même ville ; on garde toutes les recherches qui l'ont trouvé
   const uniq = new Map<string, SearchResult>();
@@ -1470,7 +1708,8 @@ export async function processCity(
   // Ce que chaque recherche a apporté (mémoire : une recherche refaite dans 30 jours réutilise ces prospects)
   const byQuery = new Map<string, string[]>();
   for (const { r, prospectId } of keptResults) for (const q of r._queries ?? []) byQuery.set(q, [...(byQuery.get(q) ?? []), prospectId]);
-  out.perQuery = search.queries.filter((q) => !q.error && !q.truncated && !failedQueries.has(q.query)).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
+  // Passe Google seule d'une recherche en mémoire : jamais mémorisée (la recherche Outscraper n'a pas été refaite)
+  out.perQuery = search.queries.filter((q) => q.kind !== "places" && !q.error && !q.truncated && !failedQueries.has(q.query)).map((q) => ({ query: q.query, received: q.received, keptIds: [...new Set(byQuery.get(q.query) ?? [])] }));
   out.created = [...new Set(out.created)];
   out.known = [...new Set(out.known)];
   return out;

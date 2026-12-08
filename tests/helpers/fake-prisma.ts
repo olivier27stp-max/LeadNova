@@ -87,6 +87,8 @@ export function createFakePrisma() {
   function matchValue(v: unknown, cond: unknown): boolean {
     if (cond && typeof cond === "object" && !(cond instanceof Date) && !Array.isArray(cond)) {
       const c = cond as Record<string, unknown>;
+      // Filtre JSON (Postgres) : { path: ["placeId"], equals: "…" } lit la valeur imbriquée
+      if (Array.isArray(c.path)) for (const k of c.path as string[]) v = v && typeof v === "object" ? (v as Record<string, unknown>)[k] : undefined;
       if ("in" in c && !(c.in as unknown[]).includes(v)) return false;
       if ("notIn" in c && (c.notIn as unknown[]).includes(v)) return false;
       // Comme en SQL : NULL n'est ni plus petit ni plus grand que rien
