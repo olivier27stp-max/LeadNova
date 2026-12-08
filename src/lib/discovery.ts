@@ -652,9 +652,11 @@ export async function searchPlaceIds(query: string, locality: string, apiKey: st
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
-      const text = (await res.text().catch(() => "")).slice(0, 200);
-      const message = `Google Places ${res.status} : ${text}`;
-      if (res.status === 401 || res.status === 403 || (res.status === 400 && /api.?key/i.test(text))) placesBroken = `Clé Google Places refusée (${res.status}) — vérifie GOOGLE_PLACES_API_KEY et l'API « Places API (New) ». ${text}`;
+      const text = await res.text().catch(() => "");
+      let reason = text.slice(0, 200);
+      try { reason = String(JSON.parse(text)?.error?.message ?? reason).slice(0, 200); } catch { /* texte brut */ }
+      const message = `Google Places ${res.status} : ${reason}`;
+      if (res.status === 401 || res.status === 403 || (res.status === 400 && /api.?key/i.test(text))) placesBroken = `clé Google refusée (${res.status} : ${reason}) — vérifie GOOGLE_PLACES_API_KEY dans Railway`;
       if (p > 0) break; // pages déjà reçues gardées
       throw new Error(placesBroken ?? message);
     }
@@ -939,7 +941,7 @@ export function buildPageCache(search: CitySearch): Map<string, SearchResult[]> 
   return cache;
 }
 
-type Existing = { id: string; archived: boolean; batchId: string | null };
+type Existing = { id: string; archived: boolean; batchId: string | null; placeId?: string | null };
 type ExistingIndex = {
   byPlace: Map<string, Existing>;
   byName: Map<string, Existing>;
@@ -962,7 +964,7 @@ async function loadExisting(workspaceId: string, ignore = false): Promise<Existi
   const idx: ExistingIndex = { byPlace: new Map(), byName: new Map(), byPhone: new Map(), bySite: new Map() };
   // Les prospects actifs passent devant les archivés (même entreprise inscrite deux fois)
   for (const p of [...rows].sort((a, b) => (a.archivedAt ? 1 : 0) - (b.archivedAt ? 1 : 0)).reverse()) {
-    const v: Existing = { id: p.id, archived: !!p.archivedAt, batchId: p.importBatchId ?? null };
+    const v: Existing = { id: p.id, archived: !!p.archivedAt, batchId: p.importBatchId ?? null, placeId: p.googlePlaceId ?? null };
     if (p.googlePlaceId) idx.byPlace.set(p.googlePlaceId, v);
     idx.byName.set(nameCityKey(p.companyName, p.city || ""), v);
     const ph = phoneKey(p.phone);
@@ -1571,6 +1573,17 @@ export async function processCity(
   const seenSites = new Set<string>();
   for (const r of unique) {
     const ex = findExisting(existing, r);
+    // Prospect déjà connu (même nom, téléphone ou site) sans identifiant Google : on le lui donne, pour que la
+    // recherche Google des zones desservies ne rachète plus jamais sa fiche
+    if (ex && r.placeId && !ex.placeId && !existing.byPlace.has(r.placeId) && !opts.dryRun) {
+      try {
+        await prisma.prospect.update({ where: { id: ex.id }, data: { googlePlaceId: r.placeId } });
+        ex.placeId = r.placeId;
+        existing.byPlace.set(r.placeId, ex);
+      } catch (error) {
+        console.error("[discovery] identifiant Google non enregistré :", error instanceof Error ? error.message : error);
+      }
+    }
     if (ex && opts.jobProspectIds?.has(ex.id)) {
       drop("deja_dans_cette_decouverte");
       keptResults.push({ r, prospectId: ex.id }); // la mémoire de la recherche garde ce qu'elle a apporté

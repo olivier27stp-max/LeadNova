@@ -235,6 +235,22 @@ test("clé Google refusée : la découverte continue, une seule ligne d'erreur, 
   assert.ok(out.perQuery.some((q) => queryKey(q.query) === queryKey("isolation Drummondville")), "recherche Outscraper mémorisée quand même");
 });
 
+test("prospect déjà connu sans identifiant Google : identifiant enregistré, sa fiche n'est plus jamais rachetée", async () => {
+  reset();
+  db._tables.prospect = [{ id: "p-heroux", workspaceId: "ws", companyName: "Isolation Héroux et Fils", city: "Drummondville", phone: "819-472-3000", googlePlaceId: null, archivedAt: null }];
+  const run1 = installFake();
+  try {
+    const ctx = ctxFor();
+    await processCity(ctx, await searchCity(ctx), { batchId: "b1" });
+  } finally {
+    run1.restore();
+  }
+  assert.ok(run1.bought.includes("ChIJheroux"), "1re fois : achetée (rien ne la reliait au prospect)");
+  assert.equal(db._tables.prospect.find((p) => p.id === "p-heroux")?.googlePlaceId, "ChIJheroux");
+  const { fake } = await discover();
+  assert.ok(!fake.bought.includes("ChIJheroux"), fake.bought.join(", "));
+});
+
 test("reprise après redémarrage : fiches Google déjà payées relues, jamais rachetées", async () => {
   reset();
   const first = await discover();
