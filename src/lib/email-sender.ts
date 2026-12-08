@@ -8,7 +8,6 @@ import { wrapInEmailTemplate, getTextFooter, getCampaignLogo, type CompanyInfo }
 import { decrypt } from "./crypto";
 import { startOfQuebecDay } from "./quebec-time";
 import { generateMessageId } from "./inbound-mail";
-import { missingPostalAddressFields, postalAddressError } from "./compliance";
 import { hasSendingCapacity, getNextSendingAccount, recordTestSend } from "./email-account-rotation";
 
 // ─── Types ───────────────────────────────────────────────
@@ -365,12 +364,6 @@ export async function sendEmail(
 
   const senderInfo = await getSenderInfo(prospect.workspaceId);
 
-  // LCAP : pas de courriel commercial sans l'adresse postale de l'entreprise
-  const missingAddress = missingPostalAddressFields(senderInfo.companyInfo);
-  if (missingAddress.length > 0) {
-    return { success: false, error: postalAddressError(missingAddress) };
-  }
-
   // Expéditeur = la boîte d'envoi (From et Reply-To : les réponses y arrivent et y sont détectées en IMAP)
   applySendingAccount(senderInfo, multiSenderAccount);
 
@@ -510,9 +503,7 @@ export function getRandomDelay(): number {
  * Bouton « Tester » d'une campagne : envoyé EXACTEMENT comme un courriel de campagne — même boîte
  * d'envoi (rotation normale), From, Reply-To, Message-ID, en-têtes List-Unsubscribe, pied et lien de
  * désabonnement. Jamais le SMTP principal ni Resend ; sans boîte disponible → refusé.
- * Seule différence : PAS de garde LCAP. Un test se fait vers sa propre adresse, pas vers un prospect :
- * il part même sans adresse postale (le pied n'a alors pas de ligne d'adresse). Les vrais envois de
- * campagne, eux, restent bloqués sans adresse complète (sendEmail, planification, activation).
+ * Comme tout envoi, il part même sans adresse postale (le pied n'a alors pas de ligne d'adresse).
  * Compte dans la journée de la boîte (journal « test »), sans créer d'envoi de campagne.
  */
 export async function sendTestFromSendingAccount(

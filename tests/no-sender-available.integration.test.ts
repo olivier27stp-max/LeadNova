@@ -195,7 +195,7 @@ test("« Tester » = courriel de campagne : mêmes From, Reply-To, en-têtes, pi
   assert.equal(db._tables.emailActivity.length, 1, "le test ne crée pas d'envoi de campagne");
 });
 
-test("« Tester » sans adresse postale → part quand même (test vers soi) ; la vraie campagne reste refusée (LCAP)", async () => {
+test("sans adresse postale : « Tester » ET le vrai courriel de campagne partent, pied sans ligne d'adresse", async () => {
   seed("smtp", "available");
   const company = (db._tables.appSettings[0].data as Record<string, Record<string, string>>).company;
   for (const k of ["address", "city", "province", "postalCode"]) company[k] = "";
@@ -204,12 +204,31 @@ test("« Tester » sans adresse postale → part quand même (test vers soi) ; l
   assert.equal(sent.length, 1);
   assert.match(String(sent[0].from), /olivier@essayerlume\.com/);
   assert.doesNotMatch(String(sent[0].text), /undefined|null|H2X|Canada/, "pied sans ligne d'adresse ni trou");
-  // Un vrai courriel de campagne, lui, ne part pas sans adresse
+  // Le vrai courriel de campagne part aussi
   const campaign = await sendEmail("p1", "Lume", "Bonjour", "c1");
-  assert.equal(campaign.success, false);
-  assert.match(String(campaign.error), /LCAP.*adresse/);
-  assert.equal(sent.length, 1, "seul le test est parti");
-  assert.equal(db._tables.emailActivity?.length ?? 0, 0, "aucun envoi de campagne enregistré");
+  assert.equal(campaign.success, true);
+  assert.equal(sent.length, 2);
+  assert.doesNotMatch(String(sent[1].text), /undefined|null|H2X|Canada/);
+  assert.equal(db._tables.emailActivity.length, 1, "envoi de campagne enregistré");
+});
+
+test("sans adresse postale : l'envoi planifié et la relance automatique partent", async () => {
+  seed("smtp", "available");
+  withAutomation();
+  const company = (db._tables.appSettings[0].data as Record<string, Record<string, string>>).company;
+  for (const k of ["address", "city", "province", "postalCode"]) company[k] = "";
+  // Envoi planifié de la campagne vers p2
+  db._tables.scheduledEmail = [{ id: "se1", workspaceId: "ws", campaignId: "c1", scheduledFor: new Date(Date.now() - 60_000), status: "PENDING", snapshotProspectIds: ["p2"], sentCount: 0, failedCount: 0 }];
+  await processScheduledEmails();
+  assert.equal(db._tables.scheduledEmail[0].status, "SENT");
+  assert.equal(sent.length, 1);
+  // Relance automatique de p1, contacté il y a 10 jours
+  Object.assign(db._tables.campaign[0], { followUpSubject: "Relance", followUpBody: "Petit suivi" });
+  db._tables.emailActivity.push({ id: "a-old", prospectId: "p1", campaignId: "c1", emailAccountId: "b1", sentAt: new Date(Date.now() - 10 * 86_400_000), bounce: false, replyReceived: false, unsubscribed: false });
+  const r = await processAutoFollowUps();
+  assert.deepEqual(r.errors, []);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].subject, "Relance");
 });
 
 test("« Tester », boîte disponible → part de la boîte d'envoi, compté dans sa journée", async () => {

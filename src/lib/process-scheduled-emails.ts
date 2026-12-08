@@ -4,7 +4,6 @@ import { sendEmail, canSendEmail, isUnverifiedGuess, NO_SENDER_AVAILABLE } from 
 import { logActivity } from "./activity";
 import { pickCampaignMessage, formProviderLabel } from "./form-detection";
 import { isQuebecWeekend } from "./quebec-time";
-import { missingPostalAddressFields, postalAddressError } from "./compliance";
 import { campaignFollowUpTemplates } from "./follow-up-templates";
 
 /** Limite journalière atteinte : on reporte au lendemain, même heure (au lieu de marquer SENT/FAILED). */
@@ -160,16 +159,6 @@ export async function processScheduledEmails(): Promise<{ processed: number; err
           : await prisma.appSettings.findFirst();
         const settingsData = settingsRecord?.data as Record<string, unknown> | null;
         const companySettings = (settingsData?.company || {}) as CompanySettings;
-
-        // LCAP : pas d'envoi sans adresse postale complète
-        const missingAddress = missingPostalAddressFields(companySettings);
-        if (missingAddress.length > 0) {
-          const error = postalAddressError(missingAddress);
-          await prisma.scheduledEmail.update({ where: { id: scheduled.id }, data: { status: "FAILED", error } });
-          await logActivity({ action: "campaign_sent", type: "error", title: `Campagne "${campaign.name}" non envoyée`, details: error, workspaceId: campaign.workspaceId ?? undefined, relatedEntityType: "campaign", relatedEntityId: campaign.id });
-          errors.push(`${scheduled.id}: ${error}`);
-          continue;
-        }
 
         // Use snapshot prospect IDs (saved at schedule time) — fall back to live campaign contacts
         let prospectIds: string[] = scheduled.snapshotProspectIds || [];
@@ -388,13 +377,6 @@ export async function processAutoFollowUps(): Promise<{ sent: number; errors: st
     const followUpIntervalDays = (automation.followUpIntervalDays as number) || 5;
     const stopOnReply = automation.stopOnReply !== false;
     const shouldSkipWeekends = automation.skipWeekends !== false;
-
-    // LCAP : pas de relance sans adresse postale complète
-    const missingAddress = missingPostalAddressFields(companySettings);
-    if (missingAddress.length > 0) {
-      allErrors.push(`${campaign.name}: ${postalAddressError(missingAddress)}`);
-      continue;
-    }
 
     // If skipWeekends is enabled and today is a weekend, skip this campaign entirely
     if (shouldSkipWeekends && isQuebecWeekend()) continue;

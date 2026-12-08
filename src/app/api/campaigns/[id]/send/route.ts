@@ -4,7 +4,6 @@ import { prisma } from "@/lib/db";
 import { sendEmail, canSendEmail, isUnverifiedGuess } from "@/lib/email-sender";
 import { logActivity } from "@/lib/activity";
 import { requireWorkspaceContext, handleWorkspaceError } from "@/lib/workspace";
-import { postalAddressIssue } from "@/lib/compliance-server";
 import { queueRemainingForTomorrow } from "@/lib/process-scheduled-emails";
 import { pickCampaignMessage, formProviderLabel } from "@/lib/form-detection";
 
@@ -94,12 +93,6 @@ export async function POST(
   });
   const settingsData = settingsRecord?.data as Record<string, unknown> | null;
   const companySettings = (settingsData?.company || {}) as CompanySettings;
-
-  // LCAP : pas d'envoi sans adresse postale complète
-  const addressIssue = await postalAddressIssue(ctx.workspaceId);
-  if (addressIssue) {
-    return NextResponse.json({ error: addressIssue, code: "POSTAL_ADDRESS_MISSING" }, { status: 400 });
-  }
 
   // Block sending if contact email is not configured
   if (!companySettings.email) {
