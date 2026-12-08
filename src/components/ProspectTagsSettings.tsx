@@ -5,7 +5,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { TAG_COLORS, TAG_COLOR_CLASSES, TAG_COLOR_LABELS, newTagId, parseProspectTags, type ProspectTag, type TagColor } from "@/lib/prospect-tags";
+import { AUTO_TAGS, TAG_COLORS, TAG_COLOR_CLASSES, TAG_COLOR_LABELS, newTagId, parseProspectTags, type ProspectTag, type TagColor } from "@/lib/prospect-tags";
 
 /** Paramètres → Prospects : créer, renommer, colorer et supprimer les tags du compte. */
 export default function ProspectTagsSettings() {
@@ -30,6 +30,10 @@ export default function ProspectTagsSettings() {
     if (!name) return;
     if (tags.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
       setMessage("Ce tag existe déjà.");
+      return;
+    }
+    if (AUTO_TAGS.some((t) => t.name.toLowerCase() === name.toLowerCase())) {
+      setMessage(`« ${name} » est déjà un tag automatique.`);
       return;
     }
     setTags([...tags, { id: newTagId(), name, color: newColor }]);
@@ -88,6 +92,17 @@ export default function ProspectTagsSettings() {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium text-foreground-muted uppercase">Automatiques</p>
+          {AUTO_TAGS.map((tag) => (
+            <div key={tag.id} className="flex items-center gap-2">
+              <span className={cn("text-xs px-2 py-0.5 rounded-full font-medium shrink-0 min-w-16 text-center", TAG_COLOR_CLASSES[tag.color])}>{tag.name}</span>
+              <span className="text-sm text-foreground-secondary">{tag.description}</span>
+            </div>
+          ))}
+          <p className="text-xs text-foreground-muted">Posés tout seuls d&apos;après la fiche (analyse du site, appels) : rien à cocher, toujours à jour.</p>
+        </div>
+        <p className="text-xs font-medium text-foreground-muted uppercase pt-2 border-t border-border">Mes tags</p>
         {!loaded ? (
           <p className="text-sm text-foreground-muted">Chargement…</p>
         ) : tags.length === 0 ? (

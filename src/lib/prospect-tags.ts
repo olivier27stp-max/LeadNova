@@ -43,3 +43,45 @@ export function parseProspectTags(value: unknown): ProspectTag[] {
 export function newTagId(): string {
   return `tag_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 }
+
+// ─── Tags automatiques ───
+// Posés d'après l'analyse du site (et les appels), jamais stockés dans Prospect.tags : toujours à jour, rien à cocher.
+// Identifiants « auto:… » (les tags du compte sont « tag_… »).
+
+export interface AutoTag extends ProspectTag {
+  description: string;
+}
+
+export const AUTO_TAGS: AutoTag[] = [
+  { id: "auto:jobber", name: "Jobber", color: "green", description: "Jobber détecté sur le site, ou noté pendant un appel" },
+  { id: "auto:no_website", name: "Sans site web", color: "gray", description: "Aucun site web dans la fiche" },
+  { id: "auto:no_form", name: "Sans formulaire", color: "orange", description: "Site analysé : aucun formulaire de contact" },
+];
+
+export const isAutoTagId = (id: string) => id.startsWith("auto:");
+
+export interface AutoTagFields {
+  competitorCrm?: string | null;
+  currentTool?: string | null;
+  website?: string | null;
+  contactFormStatus?: string | null;
+}
+
+/** Tags automatiques d'un prospect (même règle que autoTagWhere). */
+export function autoTagIds(p: AutoTagFields): string[] {
+  const ids: string[] = [];
+  if (p.competitorCrm === "Jobber" || p.currentTool === "JOBBER") ids.push("auto:jobber");
+  if (!p.website) ids.push("auto:no_website");
+  if (p.contactFormStatus === "NO_FORM") ids.push("auto:no_form");
+  return ids;
+}
+
+/** Filtre Prisma d'un tag automatique (null si l'identifiant est inconnu). */
+export function autoTagWhere(id: string): Record<string, unknown> | null {
+  switch (id) {
+    case "auto:jobber": return { OR: [{ competitorCrm: "Jobber" }, { currentTool: "JOBBER" }] };
+    case "auto:no_website": return { OR: [{ website: null }, { website: "" }] };
+    case "auto:no_form": return { contactFormStatus: "NO_FORM" };
+    default: return null;
+  }
+}
