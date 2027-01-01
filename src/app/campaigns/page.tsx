@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { motion, AnimatePresence } from "motion/react";
 import { Plus, Play, Pause, ShieldBan, Trash2, Megaphone, Inbox, Mail } from "lucide-react";
@@ -11,6 +11,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
+import { NewCampaignForm } from "@/components/campaigns/NewCampaignForm";
 import { useTranslation } from "@/components/LanguageProvider";
 
 interface Campaign {
@@ -124,7 +125,6 @@ export default function CampaignsPage() {
   const [blacklist, setBlacklist] = useState<BlacklistEntry[]>([]);
   const [showNewCampaign, setShowNewCampaign] = useState(false);
   const [showBlacklist, setShowBlacklist] = useState(false);
-  const [newCampaignName, setNewCampaignName] = useState("");
   const [newBlacklistEmail, setNewBlacklistEmail] = useState("");
   const [newBlacklistDomain, setNewBlacklistDomain] = useState("");
   const [loading, setLoading] = useState(true);
@@ -171,25 +171,11 @@ export default function CampaignsPage() {
     fetchStats(period);
   }
 
-  // Verrou synchrone : double-clic ou Entrée répétée arrivent avant le prochain rendu
-  const creatingCampaign = useRef(false);
-  async function createCampaign() {
-    if (!newCampaignName.trim() || creatingCampaign.current) return;
-    creatingCampaign.current = true;
-    try {
-      const res = await fetch("/api/campaigns", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newCampaignName }),
-      });
-      if (!res.ok) return;
-      const campaign = await res.json();
-      setCampaigns((prev) => (prev.some((c) => c.id === campaign.id) ? prev : [campaign, ...prev]));
-      setNewCampaignName("");
-      setShowNewCampaign(false);
-    } finally {
-      creatingCampaign.current = false;
-    }
+  function refreshCampaigns() {
+    fetch("/api/campaigns?overview=1")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => Array.isArray(d) && setCampaigns(d))
+      .catch(console.error);
   }
 
   async function toggleCampaignStatus(campaign: Campaign) {
@@ -250,21 +236,11 @@ export default function CampaignsPage() {
             exit={{ opacity: 0, height: 0 }}
             className="overflow-hidden mb-4"
           >
-            <div className="flex gap-2 p-4 rounded-lg border border-border bg-card">
-              <Input
-                value={newCampaignName}
-                onChange={(e) => setNewCampaignName(e.target.value)}
-                placeholder={t("campaigns", "campaignNamePlaceholder")}
-                onKeyDown={(e) => e.key === "Enter" && !e.repeat && !e.nativeEvent.isComposing && createCampaign()}
-                className="flex-1"
-              />
-              <Button onClick={createCampaign} variant="success">
-                {t("common", "create")}
-              </Button>
-              <Button variant="ghost" onClick={() => setShowNewCampaign(false)}>
-                {t("common", "cancel")}
-              </Button>
-            </div>
+            <NewCampaignForm<Campaign>
+              onCreated={(campaign) => setCampaigns((prev) => (prev.some((c) => c.id === campaign.id) ? prev : [campaign, ...prev]))}
+              onImported={refreshCampaigns}
+              onClose={() => setShowNewCampaign(false)}
+            />
           </motion.div>
         )}
       </AnimatePresence>
